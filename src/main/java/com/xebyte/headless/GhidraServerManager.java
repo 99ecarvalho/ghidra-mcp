@@ -21,7 +21,6 @@ import ghidra.framework.client.RepositoryAdapter;
 import ghidra.framework.client.RepositoryServerAdapter;
 import ghidra.framework.remote.RepositoryItem;
 import ghidra.framework.remote.User;
-import ghidra.framework.store.CheckoutType;
 import ghidra.framework.store.ItemCheckoutStatus;
 import ghidra.framework.store.Version;
 
@@ -385,117 +384,6 @@ public class GhidraServerManager {
         } catch (Exception e) {
             lastError = e.getMessage();
             return "{\"error\": \"Failed to create repository: " + escapeJson(e.getMessage()) + "\"}";
-        }
-    }
-
-    /**
-     * Check out a file from a repository.
-     *
-     * @param repoName Repository name
-     * @param filePath File path within the repository
-     * @return JSON string with result
-     */
-    public String checkoutFile(String repoName, String filePath) {
-        if (!connected || serverAdapter == null) {
-            return "{\"error\": \"Not connected to server.\"}";
-        }
-        try {
-            RepositoryAdapter repo = getRepository(repoName);
-            if (repo == null) {
-                return "{\"error\": \"Repository not found: " + escapeJson(repoName) + "\"}";
-            }
-            int lastSlash = filePath.lastIndexOf('/');
-            String parentPath = lastSlash > 0 ? filePath.substring(0, lastSlash) : "/";
-            String fileName = lastSlash >= 0 ? filePath.substring(lastSlash + 1) : filePath;
-            repo.checkout(parentPath, fileName, CheckoutType.EXCLUSIVE, null);
-            return "{\"status\": \"checked_out\", \"repository\": \"" + escapeJson(repoName) +
-                   "\", \"path\": \"" + escapeJson(filePath) + "\"}";
-        } catch (Exception e) {
-            lastError = e.getMessage();
-            return "{\"error\": \"Checkout failed: " + escapeJson(e.getMessage()) + "\"}";
-        }
-    }
-
-    /**
-     * Check in a file to the repository.
-     *
-     * @param repoName Repository name
-     * @param filePath File path within the repository
-     * @param comment Check-in comment
-     * @param keepCheckedOut If true, file remains checked out after check-in
-     * @return JSON string with result
-     */
-    public String checkinFile(String repoName, String filePath, String comment, boolean keepCheckedOut) {
-        if (!connected || serverAdapter == null) {
-            return "{\"error\": \"Not connected to server.\"}";
-        }
-        try {
-            RepositoryAdapter repo = getRepository(repoName);
-            if (repo == null) {
-                return "{\"error\": \"Repository not found: " + escapeJson(repoName) + "\"}";
-            }
-            int lastSlash = filePath.lastIndexOf('/');
-            String parentPath = lastSlash > 0 ? filePath.substring(0, lastSlash) : "/";
-            String fileName = lastSlash >= 0 ? filePath.substring(lastSlash + 1) : filePath;
-            RepositoryItem item = repo.getItem(parentPath, fileName);
-            if (item == null) {
-                return "{\"error\": \"File not found in repository: " + escapeJson(filePath) + "\"}";
-            }
-            // RepositoryAdapter does not expose a direct checkin(); the
-            // operation must go through DomainFile.checkin() on an open
-            // project. Returning a success status here would mislead an
-            // automated caller into believing the checkin happened —
-            // edits would remain un-checked-in and (per the shared-server
-            // persistence model) silently lost. Return an explicit error
-            // so the caller knows to use the project-level path instead.
-            return "{\"error\": \"checkin not supported via repository adapter\"" +
-                   ", \"status\": \"not_implemented\"" +
-                   ", \"repository\": \"" + escapeJson(repoName) + "\"" +
-                   ", \"path\": \"" + escapeJson(filePath) + "\"" +
-                   ", \"item_exists\": " + (item != null) +
-                   ", \"hint\": \"open the project and use DomainFile.checkin() — " +
-                   "in this server: /open_project then /save_program then checkin via the project file\"}";
-        } catch (Exception e) {
-            lastError = e.getMessage();
-            return "{\"error\": \"Checkin failed: " + escapeJson(e.getMessage()) + "\"}";
-        }
-    }
-
-    /**
-     * Undo a checkout, discarding local changes.
-     *
-     * @param repoName Repository name
-     * @param filePath File path within the repository
-     * @return JSON string with result
-     */
-    public String undoCheckout(String repoName, String filePath) {
-        if (!connected || serverAdapter == null) {
-            return "{\"error\": \"Not connected to server.\"}";
-        }
-        try {
-            RepositoryAdapter repo = getRepository(repoName);
-            if (repo == null) {
-                return "{\"error\": \"Repository not found: " + escapeJson(repoName) + "\"}";
-            }
-            int lastSlash = filePath.lastIndexOf('/');
-            String parentPath = lastSlash > 0 ? filePath.substring(0, lastSlash) : "/";
-            String fileName = lastSlash >= 0 ? filePath.substring(lastSlash + 1) : filePath;
-            // RepositoryAdapter does not expose undoCheckout; the operation
-            // must go through DomainFile.undoCheckout() on an open project
-            // (or terminateCheckout for an admin force-undo). Returning a
-            // success status here would leave the checkout live on the
-            // server while the caller believes it was undone.
-            return "{\"error\": \"undoCheckout not supported via repository adapter\"" +
-                   ", \"status\": \"not_implemented\"" +
-                   ", \"repository\": \"" + escapeJson(repoName) + "\"" +
-                   ", \"path\": \"" + escapeJson(filePath) + "\"" +
-                   ", \"parent\": \"" + escapeJson(parentPath) + "\"" +
-                   ", \"file\": \"" + escapeJson(fileName) + "\"" +
-                   ", \"hint\": \"open the project and use DomainFile.undoCheckout(), " +
-                   "or use /server/admin/terminate_checkout for an admin force-undo\"}";
-        } catch (Exception e) {
-            lastError = e.getMessage();
-            return "{\"error\": \"Undo checkout failed: " + escapeJson(e.getMessage()) + "\"}";
         }
     }
 

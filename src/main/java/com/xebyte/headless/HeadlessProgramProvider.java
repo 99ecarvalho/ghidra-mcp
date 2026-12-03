@@ -23,12 +23,16 @@ import ghidra.app.util.importer.MessageLog;
 import ghidra.app.util.opinion.Loaded;
 import ghidra.app.util.opinion.LoadResults;
 import ghidra.base.project.GhidraProject;
+import ghidra.framework.client.RepositoryAdapter;
+import ghidra.framework.data.CheckinHandler;
 import ghidra.framework.model.DomainFile;
 import ghidra.framework.model.DomainFolder;
 import ghidra.framework.model.Project;
 import ghidra.framework.model.ProjectData;
 import ghidra.framework.model.ProjectLocator;
 import ghidra.framework.model.ProjectManager;
+import ghidra.framework.remote.RepositoryItem;
+import ghidra.framework.store.ItemCheckoutStatus;
 import ghidra.framework.project.DefaultProjectManager;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.lang.CompilerSpec;
@@ -43,6 +47,7 @@ import ghidra.util.task.ConsoleTaskMonitor;
 import ghidra.util.task.TaskMonitor;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -430,29 +435,15 @@ public class HeadlessProgramProvider implements ProgramProvider {
     /**
      * Load a program from a Ghidra project with structured diagnostics.
      *
-     * Discussion #119 surfaced the recurring "checkout succeeded, can't open"
-     * pattern: users connect a headless Docker container to a remote Ghidra
-     * server, run /server/version_control/checkout (which acquires the
-     * server-side lock on the standalone {@link GhidraServerManager}
-     * connection), then call /load_program_from_project and get a flat
-     * "Program not found" error. The usual root cause is one of:
-     *
-     *   1. The locally-open project is a standalone project, not a shared
-     *      project bound to the server. /server/version_control/checkout
-     *      operates on the GhidraServerManager's standalone connection,
-     *      which doesn't sync content to a non-shared local project.
-     *
-     *   2. The path doesn't match the project's folder hierarchy (case,
-     *      leading slash, server folder layout vs container folder layout).
-     *
-     *   3. The project IS shared but the file hasn't been pulled to the
-     *      local cache yet — opening it triggers the server fetch but the
-     *      first call can fail if the server is unreachable.
+     * Opening can fail when the active project is local-only, the exact path
+     * does not match the project's hierarchy, or a shared repository cannot
+     * supply the file. Version-control operations use the active shared
+     * project rather than a separate server connection.
      *
      * This method returns a structured result so the endpoint handler can
      * surface what actually went wrong rather than the legacy bare null.
      */
-    public ProgramLoadResult loadProgramFromProjectDetailed(String projectPath) {
+    public synchronized ProgramLoadResult loadProgramFromProjectDetailed(String projectPath) {
         if (project == null) {
             return ProgramLoadResult.failure(
                 "No project open. Call /open_project first, pointing at the .gpr "
@@ -490,14 +481,37 @@ public class HeadlessProgramProvider implements ProgramProvider {
         }
 
         try {
-            Program program = (Program) domainFile.getDomainObject(this, true, false, monitor);
+            // In particular, a reader reloaded after checkout is already owned
+            // by this provider. Calling getDomainObject again would add another
+            // identical consumer and prevent the later checkin from closing it.
+            Program cached = versionControlProgram(domainFile);
+            if (cached != null) {
+                return ProgramLoadResult.success(cached);
+            }
+            if (openPrograms.containsKey(domainFile.getName())) {
+                return ProgramLoadResult.failure(
+                    "A different project file with this name is already open; close it first.");
+            }
+            Class<?> objectClass = domainFile.getDomainObjectClass();
+            if (objectClass == null || !Program.class.isAssignableFrom(objectClass)) {
+                return ProgramLoadResult.failure("Project path is not a Program: " + projectPath);
+            }
+            Program program = (Program) domainFile.getDomainObject(this, true, true, monitor);
             if (program == null) {
                 String serverHint = describeServerBinding(projectData);
                 return ProgramLoadResult.failure(
                     "domainFile.getDomainObject returned null for: " + projectPath
                     + (serverHint.isEmpty() ? "" : " (" + serverHint + ")"));
             }
-            registerProgram(program);
+            Program prior = openPrograms.putIfAbsent(program.getName(), program);
+            if (prior != null) {
+                // Balance only the consumer acquired above, never the existing
+                // tracked program's consumer or an unrelated same-name reader.
+                program.release(this);
+                return prior == program ? ProgramLoadResult.success(prior)
+                    : ProgramLoadResult.failure(
+                        "Another project file with this name was opened concurrently.");
+            }
             if (currentProgram == null) {
                 currentProgram = program;
             }
@@ -686,128 +700,526 @@ public class HeadlessProgramProvider implements ProgramProvider {
     }
 
     /**
-     * Check a program back in to the shared Ghidra Server, creating a new
-     * server version. This closes the #119 gap: GhidraServerManager.checkinFile
-     * cannot commit (RepositoryAdapter exposes no checkin), so a checkin must
-     * run through DomainFile.checkin() on the open shared project.
-     *
-     * Any pending edits on the open DomainObject are saved into the local
-     * project database, then the object is released BEFORE checkin. Releasing
-     * first matters: checking in while the program is still open forces
-     * keepCheckedOut=true regardless of the handler (Ghidra logs "File
-     * currently open - must keep checked-out"), so keepCheckedOut=false only
-     * actually drops the server checkout once the object is closed.
-     *
-     * @param path            project path of the file (e.g. "/scratch/writetest");
-     *                        null/empty uses the current program's own file
-     * @param comment         checkin comment (also used for the pre-checkin save)
-     * @param keepCheckedOut  keep the file checked out after the new version lands
-     * @return result map with status/version_before/version/version_bumped, or error
+     * Acquire an exclusive checkout in the active project's local store.
+     * A server checkout belonging to another project is never treated as ours.
      */
-    public Map<String, Object> checkinProgram(String path, String comment, boolean keepCheckedOut) {
-        Map<String, Object> out = new LinkedHashMap<>();
-        if (project == null) {
-            out.put("success", false);
-            out.put("error", "No project open. Call /open_project first.");
-            return out;
-        }
-        if (comment == null) {
-            comment = "";
-        }
-
-        ProjectData projectData;
+    public synchronized Map<String, Object> checkoutProgram(String path) {
+        Map<String, Object> out = versionControlResult();
+        VersionControlProgram opened = null;
+        DomainFile file = null;
         try {
-            projectData = project.getProjectData();
+            file = resolveVersionControlFile(path, false, out);
+            requireWritableVersionControlFile(file);
+            if (file.isCheckedOut()) {
+                throw new IOException("File is already checked out to this project.");
+            }
+            if (!file.canCheckout()) {
+                throw new IOException("File cannot be checked out to this project.");
+            }
+            opened = lockVersionControlProgram(file, false);
+            releaseVersionControlProgram(opened, out);
+            requireClosedVersionControlFile(file);
+            if (!file.checkout(true, monitor)) {
+                throw new IOException("Exclusive checkout denied by the repository.");
+            }
+            out.put("status", "checked_out");
+            if (!file.isCheckedOut() || !file.isCheckedOutExclusive()
+                    || file.getCheckoutStatus() == null) {
+                throw new IOException("Repository checkout did not attach an exclusive local checkout.");
+            }
+            reopenVersionControlProgram(file, opened, out);
+            addVersionControlStatus(file, out);
+            out.put("success", true);
         } catch (Exception e) {
-            out.put("success", false);
-            out.put("error", "Could not access project data: " + e.getMessage());
-            return out;
+            versionControlFailure("Checkout", e, file, opened, out);
+        } finally {
+            unlockVersionControlProgram(opened);
         }
+        return out;
+    }
 
-        Program prog;
-        DomainFile file;
-        if (path == null || path.isEmpty()) {
-            prog = currentProgram;
-            if (prog == null) {
-                out.put("success", false);
-                out.put("error", "No current program open; supply 'path'.");
-                return out;
-            }
-            file = prog.getDomainFile();
-            path = file.getPathname();
-        } else {
-            try {
-                file = projectData.getFile(path);
-            } catch (Exception e) {
-                out.put("success", false);
-                out.put("error", "Path lookup failed: " + e.getMessage());
-                return out;
-            }
-            if (file == null) {
-                out.put("success", false);
-                out.put("error", "File not found in project: " + path);
-                return out;
-            }
-            // Only treat a same-named open program as ours if its DomainFile matches.
-            Program candidate = openPrograms.get(file.getName());
-            prog = (candidate != null && file.equals(candidate.getDomainFile())) ? candidate : null;
-        }
-
-        if (!file.isVersioned()) {
-            out.put("success", false);
-            out.put("error", "File is not under version control: " + path
-                + " (add it first, or check out a versioned file)");
-            return out;
-        }
-        if (!file.isCheckedOut()) {
-            out.put("success", false);
-            out.put("error", "File is not checked out: " + path);
-            return out;
-        }
-
+    /**
+     * Undo only this project's checkout. Unsaved edits require a keep copy;
+     * they are saved safely before DomainFile creates that private copy.
+     */
+    public synchronized Map<String, Object> undoCheckoutProgram(String path, boolean keepCopy) {
+        Map<String, Object> out = versionControlResult();
+        VersionControlProgram opened = null;
+        DomainFile file = null;
         try {
-            // Save pending edits into the local project DB, then release the
-            // open object so the checkout can be dropped on checkin.
-            if (prog != null) {
-                try {
-                    if (prog.isChanged()) {
-                        prog.save(comment.isEmpty() ? "checkin" : comment, monitor);
-                    }
-                } catch (Exception e) {
-                    out.put("success", false);
-                    out.put("error", "Save before checkin failed: " + e.getMessage());
-                    return out;
+            file = resolveVersionControlFile(path, false, out);
+            requireWritableVersionControlFile(file);
+            requireOwnedCheckout(file);
+            opened = lockVersionControlProgram(file, false);
+            releaseVersionControlProgram(opened, out);
+            requireClosedVersionControlFile(file);
+            String keepName = null;
+            if (keepCopy) {
+                String base = file.getName() + ".keep";
+                keepName = base;
+                int suffix = 0;
+                RepositoryAdapter repository = project.getProjectData().getRepository();
+                while (file.getParent().getFile(keepName) != null
+                        || repository.getItem(file.getParent().getPathname(), keepName) != null) {
+                    keepName = base + "." + (++suffix);
                 }
-                closeProgram(prog);
             }
+            file.undoCheckout(keepCopy);
+            out.put("status", "checkout_undone");
+            out.put("keep_copy", keepCopy);
+            if (keepCopy) {
+                DomainFile kept = file.getParent().getFile(keepName);
+                if (kept == null || kept.isVersioned()) {
+                    throw new IOException("Checkout was undone but the keep copy could not be verified.");
+                }
+                out.put("keep_path", kept.getPathname());
+            }
+            if (file.isCheckedOut()) {
+                throw new IOException("File remains checked out after undo checkout.");
+            }
+            reopenVersionControlProgram(file, opened, out);
+            addVersionControlStatus(file, out);
+            out.put("success", true);
+        } catch (Exception e) {
+            versionControlFailure("Undo checkout", e, file, opened, out);
+        } finally {
+            unlockVersionControlProgram(opened);
+        }
+        return out;
+    }
 
-            int versionBefore = file.getVersion();
-            final String cmt = comment;
-            final boolean keep = keepCheckedOut;
-            file.checkin(new ghidra.framework.data.CheckinHandler() {
-                public boolean keepCheckedOut() { return keep; }
-                public String getComment() { return cmt; }
+    /**
+     * Refresh a clean reader, never merge or discard local work. Reopening is
+     * required: refreshing project metadata alone leaves an old Program in memory.
+     */
+    public synchronized Map<String, Object> updateProgram(String path) {
+        Map<String, Object> out = versionControlResult();
+        VersionControlProgram opened = null;
+        DomainFile file = null;
+        try {
+            file = resolveVersionControlFile(path, false, out);
+            if (file.isCheckedOut()) {
+                throw new IOException("Update refuses a local checkout; check in or undo it first.");
+            }
+            out.put("version_before", file.getVersion());
+            opened = lockVersionControlProgram(file, false);
+            releaseVersionControlProgram(opened, out);
+            requireClosedVersionControlFile(file);
+            project.getProjectData().refresh(true);
+            file = resolveVersionControlFile(file.getPathname(), false, out);
+            if (file.isCheckedOut()) {
+                throw new IOException("File became checked out during update.");
+            }
+            requireClosedVersionControlFile(file);
+            int serverVersion = serverItem(file).getVersion();
+            if (file.getVersion() != serverVersion) {
+                throw new IOException("Project refresh did not reach the latest repository version.");
+            }
+            reopenVersionControlProgram(file, opened, out);
+            addVersionControlStatus(file, out);
+            out.put("status", "updated");
+            out.put("success", true);
+        } catch (Exception e) {
+            versionControlFailure("Update", e, file, opened, out);
+        } finally {
+            unlockVersionControlProgram(opened);
+        }
+        return out;
+    }
+
+    /** Observe local checkout identity separately from all server checkout owners. */
+    public synchronized Map<String, Object> getProgramVersionControlStatus(String path) {
+        Map<String, Object> out = versionControlResult();
+        try {
+            DomainFile file = resolveVersionControlFile(path, false, out);
+            addVersionControlStatus(file, out);
+            out.put("status", "observed");
+            out.put("success", true);
+        } catch (Exception e) {
+            out.put("error", "Version control status failed: " + e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * Save and release a safely-owned program before checking in. Failed
+     * publication retains the saved local checkout; failures after publication
+     * report the actual server version and remaining local recovery state.
+     */
+    public synchronized Map<String, Object> checkinProgram(String path, String comment,
+            boolean keepCheckedOut) {
+        Map<String, Object> out = versionControlResult();
+        VersionControlProgram opened = null;
+        DomainFile file = null;
+        try {
+            file = resolveVersionControlFile(path, true, out);
+            requireWritableVersionControlFile(file);
+            requireOwnedCheckout(file);
+            int versionBefore = serverItem(file).getVersion();
+            out.put("version_before", versionBefore);
+            if (file.getVersion() != versionBefore) {
+                throw new IOException("Checkout is behind the repository; headless checkin cannot merge.");
+            }
+            opened = lockVersionControlProgram(file, true);
+            final String checkinComment = comment == null ? "" : comment;
+            saveVersionControlProgram(opened, checkinComment);
+            if (!file.canCheckin()) {
+                throw new IOException("File has no saved changes to check in or repository is read-only.");
+            }
+            releaseVersionControlProgram(opened, out);
+            requireClosedVersionControlFile(file);
+            file.checkin(new CheckinHandler() {
+                public boolean keepCheckedOut() { return keepCheckedOut; }
+                public String getComment() { return checkinComment; }
                 public boolean createKeepFile() { return false; }
             }, monitor);
-            int versionAfter = file.getVersion();
-
-            out.put("success", true);
-            out.put("status", "checked_in");
-            out.put("path", path);
-            out.put("version_before", versionBefore);
+            int versionAfter = serverItem(file).getVersion();
             out.put("version", versionAfter);
             out.put("version_bumped", versionAfter > versionBefore);
-            out.put("checked_out", file.isCheckedOut());
-            out.put("comment", comment);
+            if (versionAfter <= versionBefore) {
+                throw new IOException("Checkin returned without creating a repository version.");
+            }
+            out.put("status", "checked_in");
+            addVersionControlStatus(file, out);
+            if (file.isCheckedOut() != keepCheckedOut) {
+                throw new IOException("Version was committed, but the requested checkout state was not achieved.");
+            }
+            out.put("comment", checkinComment);
             out.put("keep_checked_out", keepCheckedOut);
-            Msg.info(this, "Checked in " + path + " (v" + versionBefore + " -> v" + versionAfter + ")");
-            return out;
+            out.put("success", true);
         } catch (Exception e) {
-            Msg.error(this, "Checkin failed for " + path, e);
-            out.put("success", false);
-            out.put("error", "Checkin failed (" + e.getClass().getSimpleName() + "): " + e.getMessage());
-            return out;
+            versionControlFailure("Checkin", e, file, opened, out);
+        } finally {
+            unlockVersionControlProgram(opened);
         }
+        return out;
+    }
+
+    private Map<String, Object> versionControlResult() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("success", false);
+        out.put("program_released", false);
+        return out;
+    }
+
+    private DomainFile resolveVersionControlFile(String path, boolean useCurrent,
+            Map<String, Object> out) throws IOException {
+        if (project == null) {
+            throw new IOException("No project open. Call /open_project first.");
+        }
+        ProjectData data = project.getProjectData();
+        RepositoryAdapter repository = data.getRepository();
+        if (repository == null) {
+            throw new IOException("Active project is not bound to a Ghidra Server repository.");
+        }
+        if (!repository.isConnected()) {
+            throw new IOException("Active project's repository is not connected.");
+        }
+        Program selected = null;
+        if (useCurrent && (path == null || path.isEmpty())) {
+            selected = currentProgram;
+            if (selected == null || selected.getDomainFile() == null) {
+                throw new IOException("No current project program; supply an absolute path.");
+            }
+            if (!data.getProjectLocator().equals(selected.getDomainFile().getProjectLocator())) {
+                throw new IOException("Current program does not belong to the active project.");
+            }
+            path = selected.getDomainFile().getPathname();
+        }
+        if (path == null || !path.startsWith("/") || path.endsWith("/")) {
+            throw new IOException("An exact absolute project file path is required.");
+        }
+        String[] parts = path.substring(1).split("/", -1);
+        DomainFolder folder = data.getRootFolder();
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i].isEmpty() || parts[i].equals(".") || parts[i].equals("..")) {
+                throw new IOException("Path must not contain empty, '.' or '..' components.");
+            }
+            if (i < parts.length - 1) {
+                // getFolder ignores folder-links, unlike ProjectData.getFile.
+                folder = folder.getFolder(parts[i]);
+                if (folder == null || folder.isLinked()) {
+                    throw new IOException("Project folder not found or is a link: " + path);
+                }
+            }
+        }
+        DomainFile file = folder.getFile(parts[parts.length - 1]);
+        if (file == null || !path.equals(file.getPathname())
+                || !data.getProjectLocator().equals(file.getProjectLocator())) {
+            throw new IOException("File not found in the active project: " + path);
+        }
+        out.put("path", file.getPathname());
+        Class<?> objectClass = file.getDomainObjectClass();
+        if (file.isLink() || objectClass == null || !Program.class.isAssignableFrom(objectClass)) {
+            throw new IOException("Path must identify a Program, not a link or another content type.");
+        }
+        if (!file.isVersioned() || file.isHijacked()) {
+            throw new IOException("File is not a versioned Program or has a private hijacking copy.");
+        }
+        if (selected != null && !sameVersionControlFile(file, selected.getDomainFile())) {
+            throw new IOException("Current program is not the resolved project file.");
+        }
+        serverItem(file); // A live lookup fails explicitly on missing files or connectivity errors.
+        return file;
+    }
+
+    private RepositoryItem serverItem(DomainFile file) throws IOException {
+        RepositoryItem item = project.getProjectData().getRepository()
+            .getItem(file.getParent().getPathname(), file.getName());
+        if (item == null || !"Program".equals(item.getContentType())) {
+            throw new IOException("Versioned Program not found in the active repository.");
+        }
+        String id = file.getFileID();
+        if (id != null && item.getFileID() != null && !id.equals(item.getFileID())) {
+            throw new IOException("Local and repository file identities differ.");
+        }
+        return item;
+    }
+
+    private void requireWritableVersionControlFile(DomainFile file) throws IOException {
+        if (!file.isInWritableProject() || file.isReadOnly()) {
+            throw new IOException("Version control operation requires a writable local project file.");
+        }
+    }
+
+    private void requireOwnedCheckout(DomainFile file) throws IOException {
+        ItemCheckoutStatus checkout = file.getCheckoutStatus();
+        if (!file.isCheckedOut() || checkout == null) {
+            throw new IOException("File has no server checkout attached to this local project.");
+        }
+        String user = project.getProjectData().getRepository().getUser().getName();
+        if (!user.equals(checkout.getUser())) {
+            throw new IOException("Local checkout belongs to another repository user.");
+        }
+    }
+
+    private boolean sameVersionControlFile(DomainFile file, DomainFile other) {
+        if (other == null || !file.getPathname().equals(other.getPathname())
+                || !file.getProjectLocator().equals(other.getProjectLocator())) {
+            return false;
+        }
+        String id = file.getFileID();
+        String otherId = other.getFileID();
+        return id == null || otherId == null || id.equals(otherId);
+    }
+
+    private Program versionControlProgram(DomainFile file) throws IOException {
+        Program found = null;
+        for (Program program : openPrograms.values()) {
+            if (sameVersionControlFile(file, program.getDomainFile())) {
+                if (found != null && found != program) {
+                    throw new IOException("Multiple open instances refer to this project file.");
+                }
+                found = program;
+            }
+        }
+        return found;
+    }
+
+    private static class VersionControlProgram {
+        final Program program;
+        final boolean wasCurrent;
+        boolean locked;
+        boolean released;
+        boolean reopenAttempted;
+
+        VersionControlProgram(Program program, boolean wasCurrent) {
+            this.program = program;
+            this.wasCurrent = wasCurrent;
+        }
+    }
+
+    private void requireIdleVersionControlProgram(Program program) throws IOException {
+        List<Object> consumers = program.getConsumerList();
+        if (consumers.size() != 1 || consumers.get(0) != this) {
+            throw new IOException("Program is in use by another consumer.");
+        }
+        if (program.isClosed() || program.isLocked()
+                || program.getCurrentTransactionInfo() != null || program.hasTerminatedTransaction()) {
+            throw new IOException("Program is busy, locked, or has an active transaction.");
+        }
+        if (program.getSynchronizedDomainObjects() != null) {
+            throw new IOException("Program shares a transaction manager with another domain object.");
+        }
+        if (AutoAnalysisManager.hasAutoAnalysisManager(program)
+                && AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()) {
+            throw new IOException("Program analysis is still running.");
+        }
+    }
+
+    private VersionControlProgram lockVersionControlProgram(DomainFile file, boolean allowDirty)
+            throws IOException {
+        if (file.isBusy() || file.canRecover()) {
+            throw new IOException("File is busy or has recovery data; recover it before version control.");
+        }
+        Program program = versionControlProgram(file);
+        for (Object consumer : file.getConsumers()) {
+            if (consumer != this) {
+                throw new IOException("Project file is in use by another consumer.");
+            }
+        }
+        if (file.isOpen() && program == null) {
+            throw new IOException("Project file is open outside this provider.");
+        }
+        if (program == null) {
+            if (file.isChanged()) {
+                throw new IOException("File has unsaved changes outside this provider.");
+            }
+            return null;
+        }
+        requireIdleVersionControlProgram(program);
+        VersionControlProgram opened = new VersionControlProgram(program, currentProgram == program);
+        if (!program.lock("Shared project version control")) {
+            throw new IOException("Program has an active transaction.");
+        }
+        opened.locked = true;
+        if (!allowDirty && (program.isChanged() || file.isChanged())) {
+            unlockVersionControlProgram(opened);
+            throw new IOException("Operation refuses unsaved program changes.");
+        }
+        return opened;
+    }
+
+    private void saveVersionControlProgram(VersionControlProgram opened, String comment)
+            throws Exception {
+        if (opened != null && opened.program.isChanged()) {
+            if (!opened.program.canSave()) {
+                throw new IOException("Unsaved edits cannot be saved to this project file.");
+            }
+            opened.program.save(comment, monitor);
+            if (opened.program.isChanged()) {
+                throw new IOException("Program still has unsaved changes after save.");
+            }
+        }
+    }
+
+    private void unlockVersionControlProgram(VersionControlProgram opened) {
+        if (opened != null && opened.locked) {
+            opened.program.unlock();
+            opened.locked = false;
+        }
+    }
+
+    private void releaseVersionControlProgram(VersionControlProgram opened, Map<String, Object> out)
+            throws IOException {
+        out.put("program_released", false);
+        if (opened == null) {
+            return;
+        }
+        // Ghidra forbids closing a locked domain object. Recheck after unlocking;
+        // never force an outstanding transaction or release another consumer.
+        unlockVersionControlProgram(opened);
+        requireIdleVersionControlProgram(opened.program);
+        if (opened.program.isChanged()) {
+            throw new IOException("Program changed before release; local edits were preserved.");
+        }
+        opened.program.release(this);
+        opened.released = true;
+        out.put("program_released", true);
+        for (Map.Entry<String, Program> entry : openPrograms.entrySet()) {
+            openPrograms.remove(entry.getKey(), opened.program);
+        }
+        if (currentProgram == opened.program) {
+            currentProgram = openPrograms.isEmpty() ? null : openPrograms.values().iterator().next();
+        }
+        if (!opened.program.isClosed()) {
+            throw new IOException("Program acquired another consumer before release; operation stopped.");
+        }
+    }
+
+    private void requireClosedVersionControlFile(DomainFile file) throws IOException {
+        if (file.isOpen() || file.isBusy() || file.isChanged() || !file.getConsumers().isEmpty()
+                || file.canRecover()) {
+            throw new IOException("File is still in use, dirty, busy, or has recovery data.");
+        }
+    }
+
+    private void reopenVersionControlProgram(DomainFile file, VersionControlProgram opened,
+            Map<String, Object> out) throws Exception {
+        if (opened == null || !opened.released || opened.reopenAttempted) {
+            return;
+        }
+        opened.reopenAttempted = true;
+        out.put("program_reopened", false);
+        Program collision = openPrograms.get(file.getName());
+        if (collision != null) {
+            throw new IOException("Cannot reopen without displacing another open program.");
+        }
+        // Never delete crash-recovery data as a side effect of recovery/reload.
+        Program program = (Program) file.getDomainObject(this, true, true, monitor);
+        if (program == null) {
+            throw new IOException("Project file did not reopen.");
+        }
+        openPrograms.put(program.getName(), program);
+        if (opened.wasCurrent || currentProgram == null) {
+            currentProgram = program;
+        }
+        out.put("program_reopened", true);
+    }
+
+    private void versionControlFailure(String operation, Exception error, DomainFile file,
+            VersionControlProgram opened, Map<String, Object> out) {
+        out.put("success", false);
+        out.put("error", operation + " failed (" + error.getClass().getSimpleName() + "): "
+            + error.getMessage());
+        unlockVersionControlProgram(opened);
+        if (file != null && opened != null && opened.released && !opened.reopenAttempted) {
+            try {
+                reopenVersionControlProgram(file, opened, out);
+            } catch (Exception reopenError) {
+                out.put("program_reopened", false);
+                out.put("reopen_error", reopenError.getMessage());
+            }
+        }
+        if (file != null) {
+            try {
+                addVersionControlStatus(file, out);
+                if (operation.equals("Checkin") && out.get("version_before") instanceof Integer) {
+                    int version = (Integer) out.get("server_version");
+                    out.put("version", version);
+                    out.put("version_bumped", version > (Integer) out.get("version_before"));
+                }
+            } catch (Exception observationError) {
+                out.put("state_error", observationError.getMessage());
+            }
+        }
+    }
+
+    private void addVersionControlStatus(DomainFile file, Map<String, Object> out)
+            throws IOException {
+        Program program = versionControlProgram(file);
+        out.put("local_version", file.getVersion());
+        out.put("checked_out", file.isCheckedOut());
+        out.put("checked_out_exclusive", file.isCheckedOutExclusive());
+        out.put("modified_since_checkout", file.modifiedSinceCheckout());
+        out.put("open", file.isOpen() || program != null);
+        out.put("dirty", file.isChanged() || (program != null && program.isChanged()));
+        out.put("busy", file.isBusy() || (program != null && (program.isLocked()
+            || program.getCurrentTransactionInfo() != null
+            || (AutoAnalysisManager.hasAutoAnalysisManager(program)
+                && AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()))));
+        out.put("recovery_available", file.canRecover());
+        int serverVersion = serverItem(file).getVersion();
+        ItemCheckoutStatus local = file.getCheckoutStatus();
+        ItemCheckoutStatus[] checkouts = file.getCheckouts();
+        List<Map<String, Object>> owners = new ArrayList<>();
+        if (checkouts != null) {
+            for (ItemCheckoutStatus checkout : checkouts) {
+                Map<String, Object> owner = new LinkedHashMap<>();
+                owner.put("checkout_id", checkout.getCheckoutId());
+                owner.put("owner", checkout.getUser());
+                owner.put("project", checkout.getProjectPath());
+                owner.put("checkout_type", checkout.getCheckoutType().toString());
+                owner.put("version", checkout.getCheckoutVersion());
+                owner.put("local", local != null
+                    && local.getCheckoutId() == checkout.getCheckoutId());
+                owners.add(owner);
+            }
+        }
+        out.put("server_version", serverVersion);
+        out.put("checkout_id", local == null ? null : local.getCheckoutId());
+        out.put("checkout_owner", local == null ? null : local.getUser());
+        out.put("checkouts", owners);
     }
 
     /**

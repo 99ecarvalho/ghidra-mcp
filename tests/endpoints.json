@@ -1,7 +1,7 @@
 {
   "version": "6.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 272,
+  "total_endpoints": 274,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -445,7 +445,7 @@
         "comment",
         "keep_checked_out"
       ],
-      "description": "Check an open program back in to the shared Ghidra Server as a new version"
+      "description": "Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state"
     },
     {
       "path": "/clear_flow_and_repair",
@@ -1523,6 +1523,15 @@
         "program"
       ],
       "description": "Read all options in a program option group with types, current values, defaults, and descriptions. Use list_option_groups to discover group names."
+    },
+    {
+      "path": "/get_program_version_control_status",
+      "method": "GET",
+      "category": "headless",
+      "params": [
+        "path"
+      ],
+      "description": "Read local and latest server versions, local checkout state, and actual server checkout owners without modifying or refreshing the program"
     },
     {
       "path": "/get_project_info",
@@ -2617,7 +2626,7 @@
         "comment",
         "keepCheckedOut"
       ],
-      "description": "Check in a version-controlled file"
+      "description": "Check in a version-controlled file; in headless mode uses the current server-bound project's exact path and any supplied repo must match"
     },
     {
       "path": "/server/version_control/checkout",
@@ -2627,7 +2636,7 @@
         "repo",
         "path"
       ],
-      "description": "Check out a version-controlled file"
+      "description": "Check out a version-controlled file; headless mode takes an exclusive local DomainFile checkout in the current server-bound project, and any supplied repo must match"
     },
     {
       "path": "/server/version_control/undo_checkout",
@@ -2635,9 +2644,10 @@
       "category": "server",
       "params": [
         "repo",
-        "path"
+        "path",
+        "keep"
       ],
-      "description": "Undo a file checkout"
+      "description": "Undo a file checkout; keep defaults to true to preserve saved local work, false intentionally discards it. Headless mode refuses unsaved live edits and requires any supplied repo to match the current server-bound project"
     },
     {
       "path": "/server/version_history",
@@ -2904,6 +2914,15 @@
       "category": "utility",
       "params": [],
       "description": "List all running Ghidra tool windows"
+    },
+    {
+      "path": "/update_program",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "path"
+      ],
+      "description": "Refresh an exact program path to the latest server version in the current server-bound project, reloading clean open readers; refuses checkouts and dirty local work"
     },
     {
       "path": "/validate_data_type",

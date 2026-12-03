@@ -524,19 +524,23 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
 
         safeContext("/server/version_control/checkout", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
-            sendResponse(exchange, serverManager.checkoutFile(params.get("repo"), params.get("path")));
+            sendResponse(exchange, withProjectRepository(params.get("repo"),
+                () -> programProvider.checkoutProgram(params.get("path"))));
         });
 
         safeContext("/server/version_control/checkin", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
             boolean keepCheckedOut = parseBooleanOrDefault(params.get("keepCheckedOut"), false);
-            sendResponse(exchange, serverManager.checkinFile(
-                params.get("repo"), params.get("path"), params.get("comment"), keepCheckedOut));
+            sendResponse(exchange, withProjectRepository(params.get("repo"),
+                () -> programProvider.checkinProgram(
+                    params.get("path"), params.get("comment"), keepCheckedOut)));
         });
 
         safeContext("/server/version_control/undo_checkout", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
-            sendResponse(exchange, serverManager.undoCheckout(params.get("repo"), params.get("path")));
+            boolean keepCopy = parseBooleanOrDefault(params.get("keep"), true);
+            sendResponse(exchange, withProjectRepository(params.get("repo"),
+                () -> programProvider.undoCheckoutProgram(params.get("path"), keepCopy)));
         });
 
         safeContext("/server/version_control/add", exchange -> {
@@ -670,6 +674,27 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         }
 
         System.out.println("Server stopped");
+    }
+
+    /**
+     * Keep repository validation and the operation under the provider's project
+     * lock so a concurrent project switch cannot redirect a validated request.
+     */
+    private String withProjectRepository(String repository,
+            java.util.function.Supplier<Map<String, Object>> operation) {
+        synchronized (programProvider) {
+            HeadlessProgramProvider.ServerBindingInfo binding =
+                programProvider.getProjectServerInfo();
+            if (binding == null || !binding.serverBound) {
+                return JsonHelper.toJson(JsonHelper.mapOf(
+                    "success", false, "error", "Open a server-bound project first."));
+            }
+            if (repository != null && !repository.equals(binding.repoName)) {
+                return JsonHelper.toJson(JsonHelper.mapOf(
+                    "success", false, "error", "repo must match the current project's repository."));
+            }
+            return JsonHelper.toJson(operation.get());
+        }
     }
 
     // ==========================================================================

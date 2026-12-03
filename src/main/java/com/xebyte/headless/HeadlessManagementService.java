@@ -212,19 +212,32 @@ public class HeadlessManagementService {
         return Response.ok(body);
     }
 
-    @McpTool(path = "/checkin_program", method = "POST", description = "Check a program back in to the shared Ghidra Server as a new version (the write-back path GhidraServerManager.checkinFile can't provide — see #119). Requires a shared (server-bound) project opened via /open_project and the file checked out. Saves pending edits and releases the open program first so keep_checked_out=false can actually drop the server checkout. Returns version_before/version/version_bumped.", category = "headless")
+    @McpTool(path = "/checkin_program", method = "POST", description = "Check an exact project program path in to the shared Ghidra Server. Requires a server-bound project and a local checkout. Saves pending edits safely and reports the observed version and checkout state; a no-change checkin does not claim a new version.", category = "headless")
     public Response checkinProgram(
-            @Param(value = "path", source = ParamSource.BODY, description = "Project path of the file (e.g. '/scratch/writetest'); empty uses the current program") String path,
+            @Param(value = "path", source = ParamSource.BODY, description = "Exact program path within the current server-bound project (e.g. '/scratch/writetest'); empty uses the current program only if it belongs to that project") String path,
             @Param(value = "comment", source = ParamSource.BODY, description = "Checkin comment") String comment,
             @Param(value = "keep_checked_out", source = ParamSource.BODY, defaultValue = "false", description = "Keep the file checked out after the new version lands") boolean keepCheckedOut) {
-        if (!programProvider.hasProject()) {
-            return Response.err("No project open. Call /open_project first.");
-        }
         Map<String, Object> res = programProvider.checkinProgram(path, comment, keepCheckedOut);
         return Response.ok(res);
     }
 
-    @McpTool(path = "/get_project_info", description = "Get info about the currently open project, including server-binding state. A shared (server-bound) project is required for /server/version_control/checkout to deliver content the headless can open; if `project_server_bound` is false, the open project is local-only.", category = "headless")
+    @McpTool(path = "/update_program", method = "POST",
+            description = "Refresh an exact program path in the current server-bound project to the latest server version, reloading clean open readers. Refuses checked-out files or dirty local work.",
+            category = "headless")
+    public Response updateProgram(
+            @Param(value = "path", source = ParamSource.BODY, description = "Exact program path within the current server-bound project") String path) {
+        return Response.ok(programProvider.updateProgram(path));
+    }
+
+    @McpTool(path = "/get_program_version_control_status", method = "GET",
+            description = "Read local and latest server versions, local checkout state, and actual server checkout owners for an exact program path in the current server-bound project. Does not modify or refresh the program.",
+            category = "headless")
+    public Response getProgramVersionControlStatus(
+            @Param(value = "path", source = ParamSource.QUERY, description = "Exact program path within the current server-bound project") String path) {
+        return Response.ok(programProvider.getProgramVersionControlStatus(path));
+    }
+
+    @McpTool(path = "/get_project_info", description = "Get info about the currently open project, including server-binding state. Headless version-control operations require a server-bound project and act on its local DomainFiles; if `project_server_bound` is false, the open project is local-only.", category = "headless")
     public Response getProjectInfo() {
         if (!programProvider.hasProject()) {
             return Response.text("{\"has_project\": false}");
@@ -238,9 +251,7 @@ public class HeadlessManagementService {
         info.put("file_count", files.size());
         info.put("program_count", programCount);
 
-        // Server-binding visibility (#119) — lets the operator confirm at
-        // a glance whether checkout flows will actually deliver content
-        // their /load_program_from_project can pick up.
+        // Expose the binding used by project-local version-control operations.
         HeadlessProgramProvider.ServerBindingInfo binding = programProvider.getProjectServerInfo();
         if (binding != null) {
             info.put("project_server_bound", binding.serverBound);

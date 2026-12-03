@@ -4,6 +4,22 @@ Complete version history for the Ghidra MCP Server project.
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- Headless shared-project checkout, checkin, and undo now act on the exact
+  program path in the current server-bound project. Checkout is exclusive and
+  attached to the local project; an optional `repo` must match that project's
+  repository. Checkin preserves live work and reports actual version changes.
+- Headless undo checkout preserves a saved local copy by default (`keep=true`).
+  `keep=false` intentionally discards saved local changes; unsaved live edits
+  are refused.
+- Added headless `POST /update_program` (`path` in the body) to refresh clean
+  readers to the latest server version, refusing checkouts or dirty local work,
+  and read-only `GET /get_program_version_control_status` (`path` in the query)
+  to report local/server versions and server checkout owners.
+
 ## v6.0.0 - 2026-07-25 (major: security hardening with a breaking default, program storage tools, provider resilience)
 
 > **⚠️ Breaking change.** The HTTP servers now reject cross-origin browser
