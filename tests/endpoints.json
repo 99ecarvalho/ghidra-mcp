@@ -1,7 +1,7 @@
 {
   "version": "6.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 274,
+  "total_endpoints": 278,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -404,6 +404,17 @@
         "program"
       ],
       "description": "Report of source file strings and their FUN_* functions"
+    },
+    {
+      "path": "/begin_write_batch",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "owner",
+        "ttl_seconds",
+        "recover"
+      ],
+      "description": "Acquire this MCP process's write lease. owner is a diagnostic label, not an identity. Use recover=true to explicitly adopt pending local work without changing it. Send the returned secret write_token in X-Ghidra-Write-Token on mutations."
     },
     {
       "path": "/bulk_fuzzy_match",
@@ -1064,6 +1075,15 @@
       "description": "Brute-force API hash resolution. Emulates a hash function with each candidate API name and returns the one that produces the target hash. Ideal for resolving ROR13, CRC32, djb2, FNV, and custom hash algorithms."
     },
     {
+      "path": "/end_write_batch",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "write_token"
+      ],
+      "description": "Release only the local write lease and report pending work. Does not save, check in, undo or terminate native checkouts. Refuses while a mutation is active."
+    },
+    {
       "path": "/exit_ghidra",
       "method": "POST",
       "category": "program",
@@ -1589,6 +1609,13 @@
       "description": "Get plugin version"
     },
     {
+      "path": "/get_write_batch_status",
+      "method": "GET",
+      "category": "headless",
+      "params": [],
+      "description": "Inspect the write lease, active operation and pending local work without exposing the secret token. A hung active operation requires operator restart and explicit recovery."
+    },
+    {
       "path": "/get_xrefs_from",
       "method": "GET",
       "category": "xref",
@@ -2042,17 +2069,6 @@
       "description": "Move data type to category"
     },
     {
-      "path": "/rename_data_type",
-      "method": "POST",
-      "category": "datatype",
-      "params": [
-        "old_name",
-        "new_name",
-        "program"
-      ],
-      "description": "Rename a data type (struct, union, enum, typedef) in place, preserving existing applications of it"
-    },
-    {
       "path": "/move_file",
       "method": "POST",
       "category": "project",
@@ -2213,6 +2229,17 @@
       "description": "Rename data symbol"
     },
     {
+      "path": "/rename_data_type",
+      "method": "POST",
+      "category": "datatype",
+      "params": [
+        "old_name",
+        "new_name",
+        "program"
+      ],
+      "description": "Rename a data type (struct, union, enum, typedef) in place, preserving existing applications of it"
+    },
+    {
       "path": "/rename_external_location",
       "method": "POST",
       "category": "rename",
@@ -2306,6 +2333,16 @@
         "program"
       ],
       "description": "Batch rename variables"
+    },
+    {
+      "path": "/renew_write_batch",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "write_token",
+        "ttl_seconds"
+      ],
+      "description": "Explicitly renew a live write token for 1..300 seconds, bounded by 1800 seconds from acquisition. Expired tokens cannot be renewed."
     },
     {
       "path": "/resize_struct",

@@ -26,7 +26,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 import bridge_mcp_ghidra as bridge  # noqa: E402
-from bridge_mcp_ghidra import dispatch, state, transport  # noqa: E402
+from bridge_mcp_ghidra import dispatch, registry, state, transport, write_context  # noqa: E402
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -43,8 +43,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler API
         self.server.hits.setdefault(self.path.split("?")[0], 0)
         self.server.hits[self.path.split("?")[0]] += 1
-        if self.path.startswith("/ok"):
-            self._reply(200, {"ok": True, "path": self.path})
+        if self.path == "/mcp/schema":
+            self._reply(200, {"tools": [{"path": "/begin_write_batch"}]})
+        elif self.path.startswith("/ok"):
+            self._reply(200, {
+                "ok": True, "path": self.path,
+                "write_token": self.headers.get("X-Ghidra-Write-Token"),
+            })
         elif self.path.startswith("/flaky"):
             # 500 twice, then 200 — drives the dispatch_get retry ladder.
             if self.server.hits["/flaky"] <= 2:
@@ -66,6 +71,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 "content_type": self.headers.get("Content-Type"),
                 "received": json.loads(raw) if raw else None,
                 "path": self.path,
+                "write_token": self.headers.get("X-Ghidra-Write-Token"),
             })
         elif self.path.startswith("/boom"):
             self._reply(500, {"error": "write failed"})
@@ -164,6 +170,33 @@ class TestDoRequestRouting(_TcpServerMixin, unittest.TestCase):
         state._transport_mode = "none"
         with self.assertRaises(ConnectionError):
             transport.do_request("GET", "/ok")
+
+    def test_dynamic_tcp_token_is_header_only(self):
+        state._transport_mode = "tcp"
+        state._active_tcp = self.base_url
+        transport.do_request("GET", "/mcp/schema")
+        fn = registry._build_tool_function(
+            "/echo", "POST", {"properties": {"name": {"type": "string"}}}
+        )
+        response = json.loads(fn(name="NewName", write_token="tcp-secret"))
+        self.assertEqual(response["write_token"], "tcp-secret")
+        self.assertEqual(response["received"], {"name": "NewName"})
+        self.assertEqual(response["path"], "/echo")
+        self.assertIsNone(write_context.current_token())
+        plain, _ = transport.do_request("POST", "/echo", json_data={})
+        self.assertIsNone(json.loads(plain)["write_token"])
+
+    def test_dynamic_tcp_get_token_is_not_a_query_parameter(self):
+        state._transport_mode = "tcp"
+        state._active_tcp = self.base_url
+        transport.do_request("GET", "/mcp/schema")
+        fn = registry._build_tool_function(
+            "/ok", "GET", {"properties": {"program": {"type": "string"}}}
+        )
+        with patch.object(state, "_require_selectors", False):
+            response = json.loads(fn(program="Example", write_token="get-secret"))
+        self.assertEqual(response["write_token"], "get-secret")
+        self.assertEqual(response["path"], "/ok?program=Example")
 
 
 class TestDispatchAgainstLiveServer(_TcpServerMixin, unittest.TestCase):
@@ -272,6 +305,21 @@ class TestUdsRequest(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(text)["received"], {"a": 1})
+
+    def test_dynamic_uds_token_is_header_only(self):
+        with patch.object(state, "_transport_mode", "uds"), patch.object(
+            state, "_active_socket", self.socket_path
+        ):
+            transport.do_request("GET", "/mcp/schema")
+            fn = registry._build_tool_function(
+                "/echo", "POST", {"properties": {"name": {"type": "string"}}}
+            )
+            response = json.loads(fn(name="NewName", write_token="uds-secret"))
+            self.assertEqual(response["write_token"], "uds-secret")
+            self.assertEqual(response["received"], {"name": "NewName"})
+            self.assertEqual(response["path"], "/echo")
+            plain, _ = transport.do_request("POST", "/echo", json_data={})
+            self.assertIsNone(json.loads(plain)["write_token"])
 
     def test_missing_socket_raises(self):
         with self.assertRaises(OSError):

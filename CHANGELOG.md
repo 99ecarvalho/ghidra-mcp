@@ -6,6 +6,21 @@ Complete version history for the Ghidra MCP Server project.
 
 ## Unreleased
 
+### Changed
+
+- **Breaking headless API safety change:** mutations now require a per-call
+  write-batch token, including legacy GET save/switch/open operations. Read-only
+  calls remain available. `begin_write_batch`, `renew_write_batch`,
+  `end_write_batch`, and `get_write_batch_status` provide exclusive local
+  ownership, bounded TTL and a hard lifetime limit, without background renewal.
+- Expired/restarted tokens are fenced out. Pending checkouts, dirty data and
+  recovery data require explicit adoption; leases never silently discard,
+  publish or terminate native Ghidra checkouts. A running operation prevents
+  handoff even after expiry.
+- The MCP bridge forwards explicit tokens in request-local headers, isolates
+  callers sharing a bridge, rejects unsupported backends, and does not replay
+  uncertain writes.
+
 ### Fixed
 
 - Headless shared-project checkout, checkin, and undo now act on the exact

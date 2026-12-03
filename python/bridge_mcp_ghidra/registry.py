@@ -7,6 +7,7 @@ import sys
 from . import dispatch
 from . import state
 from . import transport
+from . import write_context
 from .config import STATIC_TOOL_NAMES, _ALL_STATIC_TOOL_NAMES, logger
 from .schema import _TYPE_MAP, _normalize_tool_def_names, _parse_schema
 from .server import Context, mcp
@@ -45,7 +46,7 @@ def _build_tool_function(endpoint: str, http_method: str, params_schema: dict):
             return value.lower() in {"1", "true", "yes", "on"}
         return bool(value)
 
-    def handler(**kwargs):
+    def dispatch_handler(**kwargs):
         # Sanitize address parameters before dispatch
         for pname, pdef in properties.items():
             if (
@@ -108,6 +109,13 @@ def _build_tool_function(endpoint: str, http_method: str, params_schema: dict):
                 query_params=query_params or None,
             )
 
+    def handler(**kwargs):
+        # Lease control tools declare a body token; ordinary tools get a
+        # synthetic header-only capability, never a query/body parameter.
+        token = kwargs.get("write_token") if "write_token" in properties else kwargs.pop("write_token", None)
+        with write_context.use_token(token):
+            return dispatch_handler(**kwargs)
+
     # Build function signature with proper types and defaults
     # Params with defaults must come after params without defaults
     required_params = []
@@ -129,6 +137,15 @@ def _build_tool_function(endpoint: str, http_method: str, params_schema: dict):
             optional_params.append(param)
 
     sig_params = required_params + optional_params
+    if "write_token" not in properties:
+        sig_params.append(
+            inspect.Parameter(
+                "write_token",
+                inspect.Parameter.KEYWORD_ONLY,
+                default=None,
+                annotation=str | None,
+            )
+        )
     # Add dry_run parameter for POST (write) endpoints
     if use_synthetic_dry_run:
         sig_params.append(

@@ -90,6 +90,7 @@ public class SharedProjectFixture {
                 try {
                     addProgram(adminProject, "Alpha");
                     addProgram(adminProject, "Beta");
+                    addProgram(adminProject, "Gamma");
                 } finally {
                     adminProject.close();
                 }

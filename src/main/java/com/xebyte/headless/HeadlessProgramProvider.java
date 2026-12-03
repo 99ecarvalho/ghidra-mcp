@@ -25,6 +25,7 @@ import ghidra.app.util.opinion.LoadResults;
 import ghidra.base.project.GhidraProject;
 import ghidra.framework.client.RepositoryAdapter;
 import ghidra.framework.data.CheckinHandler;
+import ghidra.framework.data.DefaultProjectData;
 import ghidra.framework.model.DomainFile;
 import ghidra.framework.model.DomainFolder;
 import ghidra.framework.model.Project;
@@ -33,6 +34,8 @@ import ghidra.framework.model.ProjectLocator;
 import ghidra.framework.model.ProjectManager;
 import ghidra.framework.remote.RepositoryItem;
 import ghidra.framework.store.ItemCheckoutStatus;
+import ghidra.framework.store.FileSystem;
+import ghidra.framework.store.FolderItem;
 import ghidra.framework.project.DefaultProjectManager;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.lang.CompilerSpec;
@@ -1878,6 +1881,135 @@ public class HeadlessProgramProvider implements ProgramProvider {
      */
     public boolean hasProject() {
         return project != null;
+    }
+
+    /** Cheap provider barrier for native work that can outlive an HTTP handler. */
+    public List<Map<String, Object>> inspectBusyWriteWork() {
+        List<Map<String, Object>> busy = null;
+        for (Program program : openPrograms.values()) {
+            boolean closed = program.isClosed();
+            boolean locked = program.isLocked();
+            boolean transaction = program.getCurrentTransactionInfo() != null;
+            boolean terminated = program.hasTerminatedTransaction();
+            boolean analyzing = AutoAnalysisManager.hasAutoAnalysisManager(program)
+                && AutoAnalysisManager.getAnalysisManager(program).isAnalyzing();
+            DomainFile file = program.getDomainFile();
+            boolean fileBusy = file != null && file.isBusy();
+            if (closed || locked || transaction || terminated || analyzing || fileBusy) {
+                if (busy == null) busy = new ArrayList<>();
+                List<String> reasons = new ArrayList<>();
+                if (closed) reasons.add("closed_program");
+                if (locked) reasons.add("program_locked");
+                if (transaction) reasons.add("active_transaction");
+                if (terminated) reasons.add("terminated_transaction");
+                if (analyzing) reasons.add("auto_analysis");
+                if (fileBusy) reasons.add("domain_file_busy");
+                ProjectLocator locator = file == null ? null : file.getProjectLocator();
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("project", locator == null ? "" : locator.toString());
+                item.put("path", file == null ? program.getName() : file.getPathname());
+                item.put("program", program.getName());
+                item.put("reasons", reasons);
+                busy.add(item);
+            }
+        }
+        return busy == null ? List.of() : busy;
+    }
+
+    /**
+     * Inspect only local pending work, never other users' repository checkouts.
+     * The private filesystem's throwing inventory methods avoid the cached,
+     * failure-swallowing DomainFolder listing APIs. No files are opened or changed.
+     */
+    public synchronized List<Map<String, Object>> inspectPendingWriteWork() throws IOException {
+        Map<String, Map<String, Object>> pending = new LinkedHashMap<>();
+        if (project != null) {
+            ProjectData data = project.getProjectData();
+            if (!(data instanceof DefaultProjectData localData)) {
+                throw new IOException("The current project's local storage cannot be inspected.");
+            }
+            FileSystem files = localData.getPrivateFileSystem();
+            if (!files.isOnline()) {
+                throw new IOException("The current project's local storage is offline.");
+            }
+            inspectPendingFolder(data, files, "/", pending);
+        }
+        // Include all open programs, including imported, not-yet-persisted objects.
+        for (Program program : openPrograms.values()) {
+            DomainFile file = program.getDomainFile();
+            boolean transientProgram = !isPersistedWriteBatchProgram(file);
+            boolean dirty = program.isChanged() || (file != null && file.isChanged());
+            boolean checkedOut = file != null && file.isCheckedOut();
+            boolean recovery = file != null && file.canRecover();
+            if (transientProgram || dirty || checkedOut || recovery) {
+                addPendingWriteWork(pending, file, program.getName(), transientProgram,
+                    checkedOut, dirty, recovery);
+            }
+        }
+        return new ArrayList<>(pending.values());
+    }
+
+    private boolean isPersistedWriteBatchProgram(DomainFile file) {
+        if (file == null || file.getProjectLocator() == null
+                || file.getProjectLocator().isTransient()) {
+            return false;
+        }
+        if (file.exists()) {
+            return true;
+        }
+        // Read-only versioned programs use DomainFileProxy, whose exists() is
+        // always false. Match the backing project's file identity, not its name.
+        if (project == null || file.getFileID() == null) {
+            return false;
+        }
+        ProjectData data = project.getProjectData();
+        if (!data.getProjectLocator().equals(file.getProjectLocator())) {
+            return false;
+        }
+        DomainFile backing = data.getFile(file.getPathname());
+        return backing != null && file.getFileID().equals(backing.getFileID());
+    }
+
+    private void inspectPendingFolder(ProjectData data, FileSystem files, String folder,
+            Map<String, Map<String, Object>> pending) throws IOException {
+        for (FolderItem item : files.getItems(folder)) {
+            String path = item.getPathName();
+            DomainFile file = data.getFile(path);
+            if (file == null || !path.equals(file.getPathname())
+                    || !data.getProjectLocator().equals(file.getProjectLocator())) {
+                throw new IOException("Local project file could not be resolved: " + path);
+            }
+            boolean checkedOut = item.isCheckedOut() || file.isCheckedOut();
+            boolean dirty = file.isChanged();
+            boolean recovery = item.canRecover() || file.canRecover();
+            if (checkedOut || dirty || recovery) {
+                addPendingWriteWork(pending, file, file.getName(), false,
+                    checkedOut, dirty, recovery);
+            }
+        }
+        for (String child : files.getFolderNames(folder)) {
+            inspectPendingFolder(data, files, folder.equals("/") ? "/" + child : folder + "/" + child,
+                pending);
+        }
+    }
+
+    private void addPendingWriteWork(Map<String, Map<String, Object>> pending, DomainFile file,
+            String programName, boolean transientProgram, boolean checkedOut, boolean dirty,
+            boolean recovery) {
+        ProjectLocator locator = file == null ? null : file.getProjectLocator();
+        String projectPath = locator == null ? "" : locator.toString();
+        String path = file == null ? programName : file.getPathname();
+        String key = projectPath + "\0" + path;
+        Map<String, Object> existing = pending.get(key);
+        Map<String, Object> item = existing == null ? new LinkedHashMap<>() : existing;
+        item.put("project", projectPath);
+        item.put("path", path);
+        item.put("program", programName);
+        item.put("transient", transientProgram);
+        item.put("checked_out", checkedOut || (existing != null && Boolean.TRUE.equals(existing.get("checked_out"))));
+        item.put("dirty", dirty || (existing != null && Boolean.TRUE.equals(existing.get("dirty"))));
+        item.put("recovery_available", recovery || (existing != null && Boolean.TRUE.equals(existing.get("recovery_available"))));
+        pending.put(key, item);
     }
 
     /**

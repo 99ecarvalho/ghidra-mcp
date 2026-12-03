@@ -70,6 +70,8 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     private HeadlessEndpointHandler endpointHandler;
     private HeadlessManagementService managementService;
     private int registeredEndpointCount;
+    private WriteBatchManager writeBatchManager;
+    private WriteBatchService writeBatchService;
 
     // Ghidra server connection manager
     private GhidraServerManager serverManager;
@@ -104,6 +106,9 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         serverManager = new GhidraServerManager();
 
         managementService = new HeadlessManagementService(programProvider, serverManager);
+        writeBatchManager = new WriteBatchManager(programProvider::inspectPendingWriteWork,
+            programProvider::inspectBusyWriteWork);
+        writeBatchService = new WriteBatchService(writeBatchManager);
 
         // Load initial programs if specified
         loadInitialPrograms(args);
@@ -400,7 +405,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
             endpointHandler.getXrefCallGraphService(), endpointHandler.getDataTypeService(),
             endpointHandler.getAnalysisService(), endpointHandler.getDocumentationHashService(),
             endpointHandler.getMalwareSecurityService(), endpointHandler.getProgramScriptService(),
-            endpointHandler.getEmulationService(), managementService);
+            endpointHandler.getEmulationService(), managementService, writeBatchService);
 
         for (EndpointDef ep : scanner.getEndpoints()) {
             safeContext(ep.path(), exchange -> {
@@ -739,7 +744,26 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                     }
                 }
             }
-            handler.handle(exchange);
+            WriteBatchManager.Ticket ticket = null;
+            if (WriteBatchPolicy.requiresLease(path)) {
+                try {
+                    ticket = writeBatchManager.admit(
+                        exchange.getRequestHeaders().getFirst("X-Ghidra-Write-Token"), path);
+                } catch (WriteBatchManager.Denied denied) {
+                    byte[] body = JsonHelper.toJson(denied.result()).getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(423, body.length);
+                    try (OutputStream os = exchange.getResponseBody()) {
+                        os.write(body);
+                    }
+                    return;
+                }
+            }
+            try {
+                handler.handle(exchange);
+            } finally {
+                if (ticket != null) ticket.close();
+            }
         });
     }
 

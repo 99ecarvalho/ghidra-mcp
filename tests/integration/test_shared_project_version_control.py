@@ -2,6 +2,7 @@
 
 Build test classes, then run this file with GHIDRA_HOME and
 GHIDRA_SHARED_TEST_CLASSPATH (test-classes, classes and the SDK runtime jars).
+Set GHIDRA_SHARED_TEST_BRIDGE_DEPS to isolated MCP dependencies when the host Python lacks them.
 Before unshare, export GHIDRA_SHARED_TEST_HOST_NETNS=$(stat -Lc %i /proc/self/ns/net).
 Linux: unshare -Urn sh -c 'ip link set lo up; python3 tests/integration/test_shared_project_version_control.py'
 The runner refuses the host network namespace. TKE_SCRATCH optionally selects the temporary parent.
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -30,6 +32,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         if not host_namespace or str(os.stat("/proc/self/ns/net").st_ino) == host_namespace:
             raise RuntimeError("Record the host network namespace before unshare; never test on the host network")
         cls.processes = {}
+        cls.tokens = {}
         cls.logs = []
         cls.temporary = tempfile.TemporaryDirectory(prefix="ghidra-mcp-shared-", dir=os.environ.get("TKE_SCRATCH"))
         cls.root = Path(cls.temporary.name)
@@ -83,7 +86,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         cls.processes[role] = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
 
     @classmethod
-    def start_client(cls, role):
+    def start_client(cls, role, acquire=True):
         port = {"a": 18201, "b": 18202, "reader": 18203}[role]
         cls.start(role, "com.xebyte.headless.GhidraMCPHeadlessServer", "--port", str(port), "--bind", "127.0.0.1",
                   "--project", str(cls.root / "clients" / role / "client.gpr"))
@@ -91,6 +94,18 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         info = cls.call(role, "/get_project_info")
         if not info.get("project_server_bound"):
             raise AssertionError(info)
+        if acquire:
+            cls.acquire_batch(role)
+
+    @classmethod
+    def acquire_batch(cls, role, owner=None, ttl=120, recover=False):
+        result = cls.call(role, "/begin_write_batch", {
+            "owner": owner or "fixture_actor_" + role, "ttl_seconds": ttl, "recover": recover
+        }, write_token="")
+        if not result.get("success") or not result.get("write_token"):
+            raise AssertionError(result)
+        cls.tokens[role] = result["write_token"]
+        return result
 
     @classmethod
     def wait_for(cls, predicate, label):
@@ -108,13 +123,17 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         raise AssertionError("Timed out: " + label + "\n" + cls.log_text())
 
     @classmethod
-    def call(cls, role, endpoint, body=None, **query):
+    def call(cls, role, endpoint, body=None, write_token=None, **query):
         port = {"a": 18201, "b": 18202, "reader": 18203}[role]
         url = "http://127.0.0.1:" + str(port) + endpoint
         if query:
             url += "?" + urllib.parse.urlencode(query)
         data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        token = cls.tokens.get(role) if write_token is None else write_token
+        if token:
+            headers["X-Ghidra-Write-Token"] = token
+        request = urllib.request.Request(url, data=data, headers=headers)
         try:
             response = cls.opener.open(request, timeout=15)
         except urllib.error.HTTPError as error:
@@ -171,7 +190,71 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.assertNotIn("error", result, result)
         self.assertIn(name, self.name(role))
 
+    def verify_real_bridge(self):
+        env = dict(os.environ)
+        env.pop("GHIDRA_MCP_AUTH_TOKEN", None)
+        env.pop("PYTHONOPTIMIZE", None)
+        env["PYTHONPATH"] = os.environ.get("GHIDRA_SHARED_TEST_BRIDGE_DEPS", "")
+        probe = Path(__file__).with_name("shared_bridge_probe.py")
+        result = subprocess.run([sys.executable, str(probe)], env=env, text=True,
+                                input=json.dumps({"url": "http://127.0.0.1:18201", "token": self.tokens["a"]}),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("GetBridgeValue", self.name("a", "Gamma"))
+
+    def verify_write_batch_fencing(self):
+        original = self.tokens["a"]
+        self.denied(self.call("a", "/begin_write_batch", {"owner": "other_actor"}))
+        self.denied(self.call("a", "/load_program_from_project", {"path": "/Gamma"}, write_token=""))
+        self.denied(self.call("a", "/load_program_from_project", {"path": "/Gamma"}, write_token="wrong-token"))
+        self.load("a", "/Gamma")
+        self.denied(self.call("a", "/rename_function_by_address", {
+            "function_address": "9999", "new_name": "GetInvalidValue"
+        }, program="Gamma"))
+        self.ok(self.checkout("a", "/Gamma"))  # A failed operation must release its admission ticket.
+        self.verify_real_bridge()
+        self.ok(self.call("a", "/end_write_batch", {"write_token": original}))
+        self.denied(self.call("a", "/begin_write_batch", {"owner": "new_actor"}))
+        short = self.acquire_batch("a", owner="short_actor", ttl=2, recover=True)["write_token"]
+        self.ok(self.call("a", "/renew_write_batch", {"write_token": short, "ttl_seconds": 4}))
+        time.sleep(2.1)
+        self.call("a", "/save_program", program="Gamma")  # Still admitted after the original TTL.
+        renamed = self.call("a", "/rename_function_by_address", {
+            "function_address": "1000", "new_name": "GetAbandonedValue"
+        }, program="Gamma")
+        self.assertNotIn("error", renamed)
+        self.assertIn("GetAbandonedValue", self.name("a", "Gamma"))
+        status = self.ok(self.call("a", "/get_write_batch_status", write_token=""))
+        self.assertNotIn(short, json.dumps(status))
+        self.denied(self.call("a", "/save_program", write_token="", program="Gamma"))
+        self.denied(self.call("a", "/save_all_programs", write_token="wrong-token"))
+        self.denied(self.call("a", "/switch_program", write_token="", name="Gamma"))
+        self.denied(self.call("a", "/open_program", write_token="", name="Gamma"))
+        time.sleep(2.1)
+        self.denied(self.call("a", "/save_program", write_token=short, program="Gamma"))
+        self.denied(self.call("a", "/renew_write_batch", {"write_token": short, "ttl_seconds": 120}))
+        pending = self.denied(self.call("a", "/begin_write_batch", {"owner": "successor"}, write_token=""))
+        self.assertIn("/Gamma", json.dumps(pending))
+        replacement = self.acquire_batch("a", owner="successor", recover=True)["write_token"]
+        self.assertNotEqual(short, replacement)
+        self.denied(self.call("a", "/end_write_batch", {"write_token": short}, write_token=short))
+        self.denied(self.call("a", "/rename_function_by_address", {
+            "function_address": "1000", "new_name": "GetStaleValue"
+        }, program="Gamma", write_token=short))
+        self.assertIn("GetAbandonedValue", self.name("a", "Gamma"))
+        self.load("b", "/Gamma")
+        self.assertIn("GetInitialValue", self.name("b", "Gamma"))  # Expiry never publishes.
+        self.denied(self.checkout("b", "/Gamma"))  # Or drops the native Ghidra checkout.
+        self.call("a", "/save_program", program="Gamma")
+        self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Gamma", "keep": False}))
+        self.ok(self.call("a", "/end_write_batch", {"write_token": replacement}))
+        idle = self.acquire_batch("a", owner="forgotten_idle_actor", ttl=1)["write_token"]
+        time.sleep(1.1)
+        self.acquire_batch("a", owner="next_actor")  # No pending work: no manual unlock needed.
+        self.denied(self.call("a", "/end_write_batch", {"write_token": idle}, write_token=idle))
+
     def test_two_clients_publish_refresh_undo_and_recover(self):
+        self.verify_write_batch_fencing()
         self.load("a")
         self.load("b")
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -246,7 +329,12 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.processes["a"].kill()
         self.processes["a"].wait()
         self.denied(self.checkout("b"))
-        self.start_client("a")
+        previous_token = self.tokens["a"]
+        self.start_client("a", acquire=False)
+        self.denied(self.call("a", "/load_program_from_project", {"path": "/Alpha"}, write_token=previous_token))
+        pending = self.denied(self.call("a", "/begin_write_batch", {"owner": "after_restart"}, write_token=""))
+        self.assertIn("/Alpha", json.dumps(pending))
+        self.acquire_batch("a", owner="after_restart", recover=True)
         self.load("a")
         self.assertIn("GetRecoveredValue", self.name("a"))
         recovered = self.ok(self.call("a", "/server/version_control/checkin",
