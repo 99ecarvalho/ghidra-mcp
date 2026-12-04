@@ -430,14 +430,18 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         local = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
         self.assertTrue(local["modified_since_checkout"], local)
         self.assertFalse(local["dirty"], local)  # Auto-checkpoint saved the edit, but did not publish.
+        self.assertEqual(self.call_response("a", "/health")[0], 200)
 
         # Keep the RMI TCP connections open but make the upstream stop replying.
-        # The old synchronous health handler hangs here, unlike a refused connection.
+        # Health should keep a fresh success briefly, then fail closed, without waiting on RMI.
         server = self.processes["server"]
         server.send_signal(signal.SIGSTOP)
         try:
+            suspended = time.monotonic()
+            self.assertEqual(self.call_response("a", "/health")[0], 200)
             self.wait_for(lambda: self.call_response("a", "/health")[0] == 503,
                           "health expires with a silent upstream")
+            self.assertLess(time.monotonic() - suspended, 4, "stale success was retained too long")
             started = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(max_workers=17) as requests:
                 health_calls = [requests.submit(self.call_response, "a", "/health") for _ in range(16)]
@@ -447,7 +451,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
                     status, reply = request.result(timeout=2)
                     self.assertEqual((status, reply["repository_status"]), (503, "unavailable"))
             elapsed = time.monotonic() - started
-            self.assertLess(elapsed, 3, "silent upstream delayed MCP probes or local reads")
+            self.assertLess(elapsed, 0.75, "HTTP workers waited for the stalled repository")
             print(f"16 concurrent health requests and a cached read finished in {elapsed:.2f}s", flush=True)
         finally:
             server.send_signal(signal.SIGCONT)

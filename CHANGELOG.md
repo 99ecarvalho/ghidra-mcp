@@ -46,8 +46,11 @@ Complete version history for the Ghidra MCP Server project.
   503 with `repository_status: unavailable` if it cannot be reached, even
   when loaded programs remain readable locally. Local-only projects remain
   healthy. A probe never takes over a checkout or reopens the project.
-  The HTTP probe waits at most one second, shares one in-flight RMI call, and
-  reuses recent results for one second; a silent upstream cannot accumulate probes.
+  One background worker samples the repository after each one-second delay,
+  even without HTTP traffic. Health requests never wait for RMI and use only
+  the active project's last successful sample, valid for up to three seconds.
+  Until the first success, after a failed sample, or when a sample expires,
+  the shared project is unavailable.
 - Abandoned lease contenders no longer reserve an idle MCP for minutes.
   Durable plans briefly retry known contention and return `waiting_for_lease`
   for safe resumption if it persists; ambiguous writes still require review.

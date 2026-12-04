@@ -621,14 +621,18 @@ public class HeadlessProgramProvider implements ProgramProvider {
         Project current = project;
         if (current == null) return RepositoryHealth.NOT_APPLICABLE;
         try {
-            RepositoryAdapter repository = current.getProjectData().getRepository();
-            RepositoryHealth health = repository == null ? RepositoryHealth.NOT_APPLICABLE
-                : repositoryProbe.reachable(repository) ? RepositoryHealth.CONNECTED
+            RepositoryHealth health = current.getProjectData().getRepository() == null
+                ? RepositoryHealth.NOT_APPLICABLE
+                : repositoryProbe.reachable(current) ? RepositoryHealth.CONNECTED
                 : RepositoryHealth.UNAVAILABLE;
             return current == project ? health : RepositoryHealth.UNAVAILABLE;
         } catch (IllegalStateException unavailable) {
             return RepositoryHealth.UNAVAILABLE;
         }
+    }
+
+    void startRepositoryProbe() {
+        repositoryProbe.start(this::getProject);
     }
 
     void stopRepositoryProbe() {
