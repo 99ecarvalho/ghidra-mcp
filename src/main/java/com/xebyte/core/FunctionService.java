@@ -729,7 +729,7 @@ public class FunctionService {
                 if (hungarianWarning != null) {
                     return Response.ok(JsonHelper.mapOf("status", "success", "message", "Variable renamed", "warnings", List.of(hungarianWarning)));
                 }
-                return Response.text("Variable renamed");
+                return Response.ok(JsonHelper.mapOf("status", "success", "message", "Variable renamed"));
             }
         } catch (Exception e) {
             String errorMsg = "Failed to execute rename on Swing thread: " + e.getMessage();
@@ -738,7 +738,7 @@ public class FunctionService {
         } finally {
             decomp.dispose();
         }
-        return Response.text("Failed to rename variable");
+        return Response.err("Failed to rename variable");
     }
 
     public Response renameVariableInFunction(String functionName, String oldVarName, String newVarName) {
@@ -1073,9 +1073,9 @@ public class FunctionService {
             if (!result.getErrorMessage().isEmpty()) {
                 msg += "\n\nWarnings/Debug Info:\n" + result.getErrorMessage();
             }
-            return Response.text(msg);
+            return Response.ok(JsonHelper.mapOf("success", true, "message", msg));
         } else {
-            return Response.text("Failed to set function prototype: " + result.getErrorMessage());
+            return Response.err("Failed to set function prototype: " + result.getErrorMessage());
         }
     }
 
@@ -3296,6 +3296,9 @@ public class FunctionService {
             @Param(value = "variable_renames", source = ParamSource.BODY) Map<String, String> variableRenames,
             @Param(value = "force_individual", source = ParamSource.BODY, defaultValue = "false") boolean forceIndividual,
             @Param(value = "program", defaultValue = "") String programName) {
+        if (forceIndividual) {
+            return batchRenameVariablesIndividual(functionAddress, variableRenames, programName);
+        }
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
@@ -3310,7 +3313,6 @@ public class FunctionService {
         final List<String> errors = new ArrayList<>();
         final List<String> warnings = new ArrayList<>();
         final AtomicReference<Function> funcRef = new AtomicReference<>(null);
-        final AtomicReference<String> fallbackResult = new AtomicReference<>(null);
         final AtomicReference<String> errorRef = new AtomicReference<>(null);
 
         try {
@@ -3405,6 +3407,7 @@ public class FunctionService {
                                             Variable[] allVars = func.getAllVariables();
                                             for (Variable var : allVars) {
                                                 String oldName = var.getName();
+                                                existingNames.add(oldName);
                                                 String newName = variableRenames.get(oldName);
 
                                                 if (newName != null && !newName.isEmpty() && !oldName.equals(newName) && !renamedVars.contains(oldName)) {
@@ -3418,8 +3421,14 @@ public class FunctionService {
                                                     }
                                                 }
                                             }
+                                            for (String oldName : variableRenames.keySet()) {
+                                                if (!existingNames.contains(oldName)) {
+                                                    variablesFailed.incrementAndGet();
+                                                    errors.add("Variable not found: " + oldName);
+                                                }
+                                            }
                                         } catch (Exception e) {
-                                            Msg.warn(this, "Storage variable rename encountered error: " + e.getMessage());
+                                            errors.add("Storage variable rename encountered error: " + e.getMessage());
                                         }
                                     } else {
                                         errors.add("Failed to get LocalSymbolMap from decompiler");
@@ -3439,16 +3448,8 @@ public class FunctionService {
 
                     success.set(true);
                 } catch (Exception e) {
-                    // If batch operation fails, try individual operations as fallback
-                    Msg.warn(this, "Batch rename variables failed, attempting individual operations: " + e.getMessage());
-                    try {
-                        // Try individual operations (transactions will be closed in finally)
-                        Response individualResult = batchRenameVariablesIndividual(functionAddress, variableRenames, programName);
-                        fallbackResult.set(individualResult.toJson());
-                    } catch (Exception fallbackE) {
-                        errorRef.set("Batch operation failed and fallback also failed: " + e.getMessage());
-                        Msg.error(this, "Both batch and individual rename operations failed", e);
-                    }
+                    errorRef.set("Batch variable rename failed: " + e.getMessage());
+                    Msg.error(this, "Batch variable rename failed", e);
                 } finally {
                     // ALWAYS close transactions — nested transactions must be closed inner-first
                     program.endTransaction(eventTx, success.get());
@@ -3476,18 +3477,13 @@ public class FunctionService {
                 }
             });
 
-            // Return fallback result if used
-            if (fallbackResult.get() != null) {
-                return Response.text(fallbackResult.get());
-            }
-
             if (errorRef.get() != null) {
                 return Response.err(errorRef.get());
             }
 
             if (success.get()) {
                 Map<String, Object> resultMap = new LinkedHashMap<>();
-                resultMap.put("success", true);
+                resultMap.put("success", errors.isEmpty());
                 resultMap.put("method", "batch");
                 resultMap.put("variables_renamed", variablesRenamed.get());
                 resultMap.put("variables_failed", variablesFailed.get());
@@ -3796,6 +3792,10 @@ public class FunctionService {
      * This method uses decompilation but is more reliable for persistence.
      */
     public Response batchRenameVariablesIndividual(String functionAddress, Map<String, String> variableRenames, String programName) {
+        if (variableRenames == null) {
+            return Response.err("variable_renames is required");
+        }
+
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
@@ -3834,12 +3834,13 @@ public class FunctionService {
 
             try {
                 Response renameResult = renameVariableInFunction(functionName[0], oldName, newName, programName);
-                String resultText = renameResult.toJson();
-                if (resultText.equals("Variable renamed")) {
+                if (renameResult instanceof Response.Ok) {
                     variablesRenamed.incrementAndGet();
                 } else {
                     variablesFailed.incrementAndGet();
-                    errors.add("Failed to rename '" + oldName + "' to '" + newName + "': " + resultText);
+                    String diagnostic = renameResult instanceof Response.Err failure
+                        ? failure.message() : "Unconfirmed rename result";
+                    errors.add("Failed to rename '" + oldName + "' to '" + newName + "': " + diagnostic);
                 }
             } catch (Exception e) {
                 variablesFailed.incrementAndGet();
@@ -3848,7 +3849,7 @@ public class FunctionService {
         }
 
         Map<String, Object> resultMap = new LinkedHashMap<>();
-        resultMap.put("success", true);
+        resultMap.put("success", errors.isEmpty());
         resultMap.put("method", "individual");
         resultMap.put("variables_renamed", variablesRenamed.get());
         resultMap.put("variables_failed", variablesFailed.get());

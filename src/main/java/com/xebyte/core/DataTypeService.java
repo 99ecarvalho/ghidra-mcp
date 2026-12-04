@@ -58,6 +58,84 @@ public class DataTypeService {
     }
 
     // -----------------------------------------------------------------------
+    // Structured outcomes for write endpoints
+    //
+    // Every write returns a JSON object. Success carries success=true; a
+    // validation refusal carries success=false, status="rejected" and a typed
+    // "error" code; a write that threw (and was rolled back) carries
+    // status="failed". "message" always keeps the human-readable diagnostic.
+    // -----------------------------------------------------------------------
+
+    private static void putPairs(Map<String, Object> map, Object... pairs) {
+        if (pairs.length % 2 != 0) {
+            throw new IllegalArgumentException("extra metadata requires key/value pairs");
+        }
+        for (int i = 0; i < pairs.length; i += 2) {
+            map.put(String.valueOf(pairs[i]), pairs[i + 1]);
+        }
+    }
+
+    private static Response written(String message, Object... extra) {
+        Map<String, Object> map = JsonHelper.mapOf("success", true, "message", message);
+        putPairs(map, extra);
+        return Response.ok(map);
+    }
+
+    private static Response negative(String status, String code, String message, Object... extra) {
+        Map<String, Object> map = JsonHelper.mapOf(
+                "success", false, "status", status, "error", code, "message", message);
+        putPairs(map, extra);
+        return Response.ok(map);
+    }
+
+    /** Nothing was written: the request was refused before or during validation. */
+    private static Response rejected(String code, String message, Object... extra) {
+        return negative("rejected", code, message, extra);
+    }
+
+    /** The write transaction threw and was rolled back; program state is unchanged. */
+    private static Response failed(String code, String message, Object... extra) {
+        return negative("failed", code, message, extra);
+    }
+
+    /** True when {@code response} is a structured success (success=true). */
+    static boolean isSuccess(Response response) {
+        return response instanceof Response.Ok ok
+                && ok.data() instanceof Map<?, ?> map
+                && Boolean.TRUE.equals(map.get("success"));
+    }
+
+    private static String messageOf(Response response) {
+        if (response instanceof Response.Ok ok && ok.data() instanceof Map<?, ?> map) {
+            Object message = map.get("message");
+            if (message == null) message = map.get("error");
+            return message != null ? String.valueOf(message) : "";
+        }
+        return response instanceof Response.Err err ? err.message() : response.toJson();
+    }
+
+    /** Thrown inside a write transaction to refuse the request and roll everything back. */
+    private static final class TxRejection extends RuntimeException {
+        final String code;
+        final Object[] extra;
+
+        TxRejection(String code, String message, Object... extra) {
+            super(message);
+            this.code = code;
+            this.extra = extra;
+        }
+    }
+
+    /** Map an exception escaping executeWrite (transaction already rolled back) to a response. */
+    private static Response txError(Exception e, String what) {
+        if (e instanceof TxRejection r) {
+            return rejected(r.code, r.getMessage(), r.extra);
+        }
+        String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+        return failed("write_failed", what + ": " + msg);
+    }
+
+    // -----------------------------------------------------------------------
     // Helper Classes
     // -----------------------------------------------------------------------
 
@@ -479,11 +557,11 @@ public class DataTypeService {
                    description = "If true and a same-named type exists with size <= 1 byte (typical /Demangler stub), delete it first then create the struct.") boolean replacePlaceholder,
             @Param(value = "program", description = "Target program name", defaultValue = "") String programName) {
         if (name == null || name.isEmpty()) {
-            return Response.text("Structure name is required");
+            return rejected("name_required", "Structure name is required");
         }
 
         if (fieldsJson == null || fieldsJson.isEmpty()) {
-            return Response.text(badFieldsFormatHint("Fields JSON is required"));
+            return rejected("invalid_fields", badFieldsFormatHint("Fields JSON is required"));
         }
 
         // Cheap up-front shape check (issue #167): give the model a clear
@@ -492,7 +570,7 @@ public class DataTypeService {
         // concrete fix instead of a generic "No valid fields provided".
         String fieldsTrimmed = fieldsJson.trim();
         if (!fieldsTrimmed.startsWith("[") || !fieldsTrimmed.endsWith("]")) {
-            return Response.text(badFieldsFormatHint(
+            return rejected("invalid_fields", badFieldsFormatHint(
                     "fields parameter must be a JSON array (got: "
                             + fieldsTrimmed.substring(0, Math.min(60, fieldsTrimmed.length()))
                             + "...)"));
@@ -502,115 +580,141 @@ public class DataTypeService {
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
 
-        final StringBuilder resultMsg = new StringBuilder();
-        final AtomicBoolean successFlag = new AtomicBoolean(false);
-
-        try {
-            // Parse the fields JSON (simplified parsing for basic structure)
-            // Expected format: [{"name":"field1","type":"int"},{"name":"field2","type":"char"}]
-            List<FieldDefinition> fields = parseFieldsJson(fieldsJson);
-
-            if (fields.isEmpty()) {
-                return Response.text(badFieldsFormatHint(
-                        "No valid fields parsed — every field must have name and type"));
+        DataTypeManager dtm = program.getDataTypeManager();
+        DataType existingType = ServiceUtils.findDataTypeByNameInAllCategories(dtm, name);
+        DataType placeholder = null;
+        if (existingType != null) {
+            if (replacePlaceholder && existingType.getLength() <= 1) {
+                placeholder = existingType;
+            } else {
+                return rejected("already_exists", "Structure with name '" + name + "' already exists"
+                        + " (" + existingType.getPathName() + ", " + existingType.getLength()
+                        + " bytes). Use replace_placeholder=true for 1-byte stubs, or resolve_duplicate_type.",
+                        "name", name, "existing_path", existingType.getPathName(),
+                        "existing_size", existingType.getLength());
             }
-
-            DataTypeManager dtm = program.getDataTypeManager();
-
-            // Check if struct already exists
-            DataType existingType = ServiceUtils.findDataTypeByNameInAllCategories(dtm, name);
-            if (existingType != null) {
-                if (replacePlaceholder && existingType.getLength() <= 1) {
-                    if (!deletePlaceholderType(program, existingType, name, new StringBuilder())) {
-                        return Response.text("Failed to remove 1-byte placeholder '"
-                                + existingType.getPathName() + "' before create_struct");
-                    }
-                } else {
-                    return Response.text("Structure with name '" + name + "' already exists"
-                            + " (" + existingType.getPathName() + ", " + existingType.getLength()
-                            + " bytes). Use replace_placeholder=true for 1-byte stubs, or resolve_duplicate_type.");
-                }
-            }
-
-            // Pre-resolve all field types before entering the transaction
-            Map<FieldDefinition, DataType> resolvedTypes = new java.util.LinkedHashMap<>();
-            for (FieldDefinition field : fields) {
-                DataType fieldType = ServiceUtils.resolveDataType(dtm, field.type);
-                if (fieldType == null) {
-                    return Response.text("Unknown field type: " + field.type);
-                }
-                resolvedTypes.put(field, fieldType);
-            }
-
-            // Determine if any fields have explicit offsets
-            boolean hasOffsets = fields.stream().anyMatch(f -> f.offset >= 0);
-
-            // Calculate required struct size from field offsets
-            int requiredSize = 0;
-            if (hasOffsets) {
-                for (Map.Entry<FieldDefinition, DataType> entry : resolvedTypes.entrySet()) {
-                    int off = entry.getKey().offset;
-                    int len = entry.getValue().getLength();
-                    if (off >= 0 && off + len > requiredSize) {
-                        requiredSize = off + len;
-                    }
-                }
-            }
-            final int structInitSize = requiredSize;
-            final boolean hasOffsetsFinal = hasOffsets;
-
-            // Create the structure under the injected threading strategy so the
-            // mutation runs on the EDT (GUI) or under the global write lock
-            // (headless) with transaction commit/rollback handled centrally.
-            try {
-                threadingStrategy.executeWrite(program, "Create Structure: " + name, () -> {
-                    ghidra.program.model.data.StructureDataType struct =
-                        new ghidra.program.model.data.StructureDataType(name, structInitSize);
-
-                    for (Map.Entry<FieldDefinition, DataType> entry : resolvedTypes.entrySet()) {
-                        FieldDefinition field = entry.getKey();
-                        DataType fieldType = entry.getValue();
-
-                        if (field.offset >= 0 && hasOffsetsFinal) {
-                            // Place field at explicit offset
-                            struct.replaceAtOffset(field.offset, fieldType,
-                                fieldType.getLength(), field.name, "");
-                        } else {
-                            // Append to end
-                            struct.add(fieldType, fieldType.getLength(), field.name, "");
-                        }
-                    }
-
-                    // Add the structure to the data type manager
-                    DataType createdStruct = dtm.addDataType(struct, null);
-
-                    successFlag.set(true);
-                    resultMsg.append("Successfully created structure '").append(name).append("' with ")
-                            .append(fields.size()).append(" fields, total size: ")
-                            .append(createdStruct.getLength()).append(" bytes");
-                    return null;
-                });
-            } catch (Exception e) {
-                String msg = e.getMessage() != null ? e.getMessage() : e.toString();
-                Msg.error(this, "Error creating structure", e);
-                return Response.err("Error creating structure: " + msg);
-            }
-
-            // executeWrite already flushed events; keep the post-create settle.
-            if (successFlag.get()) {
-                try {
-                    Thread.sleep(50);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-
-        } catch (Throwable e) {
-            String msg = e.getMessage() != null ? e.getMessage() : e.toString();
-            return Response.err(msg);
         }
 
-        return resultMsg.length() > 0 ? Response.text(resultMsg.toString()) : Response.err("Unknown failure");
+        return createStructCore(program, name, fieldsJson, placeholder, 0);
+    }
+
+    /**
+     * Create a structure in a single transaction. When {@code replace} is non-null it is removed in the
+     * same transaction, so a failed create never leaves the old type deleted. {@code minSize} (> 0) pads
+     * the new structure to at least that many bytes and is refused when it would clip defined fields.
+     */
+    private Response createStructCore(Program program, String name, String fieldsJson,
+                                      DataType replace, int minSize) {
+        final List<FieldDefinition> fields;
+        try {
+            fields = parseFieldsJson(fieldsJson);
+        } catch (IllegalArgumentException e) {
+            return rejected("invalid_fields", badFieldsFormatHint(e.getMessage()));
+        }
+        if (fields.isEmpty()) {
+            return rejected("invalid_fields", badFieldsFormatHint(
+                    "No valid fields parsed — every field must have name and type"));
+        }
+
+        DataTypeManager dtm = program.getDataTypeManager();
+
+        // Pre-resolve all field types before entering the transaction
+        Map<FieldDefinition, DataType> resolvedTypes = new java.util.LinkedHashMap<>();
+        for (FieldDefinition field : fields) {
+            DataType fieldType = ServiceUtils.resolveDataType(dtm, field.type);
+            if (fieldType == null) {
+                return rejected("unknown_field_type", "Unknown field type: " + field.type,
+                        "field", field.name, "type_name", field.type);
+            }
+            resolvedTypes.put(field, fieldType);
+        }
+
+        // Determine if any fields have explicit offsets
+        boolean hasOffsets = fields.stream().anyMatch(f -> f.offset >= 0);
+
+        // Calculate required struct size from field offsets
+        int requiredSize = 0;
+        if (hasOffsets) {
+            for (Map.Entry<FieldDefinition, DataType> entry : resolvedTypes.entrySet()) {
+                int off = entry.getKey().offset;
+                int len = entry.getValue().getLength();
+                if (off >= 0 && off + len > requiredSize) {
+                    requiredSize = off + len;
+                }
+            }
+        }
+        final int structInitSize = requiredSize;
+        final boolean hasOffsetsFinal = hasOffsets;
+
+        // The mutation runs on the EDT (GUI) or under the global write lock
+        // (headless); any exception rolls the whole transaction back.
+        try {
+            return threadingStrategy.executeWrite(program, "Create Structure: " + name, () -> {
+                String replacedPath = null;
+                int replacedSize = 0;
+                if (replace != null) {
+                    replacedPath = replace.getPathName();
+                    replacedSize = replace.getLength();
+                    if (!dtm.remove(replace, null)) {
+                        throw new TxRejection("replace_failed", "Could not remove existing type '"
+                                + replacedPath + "' (in use or locked); nothing was changed",
+                                "existing_path", replacedPath);
+                    }
+                }
+
+                ghidra.program.model.data.StructureDataType struct =
+                    new ghidra.program.model.data.StructureDataType(name, structInitSize);
+
+                for (Map.Entry<FieldDefinition, DataType> entry : resolvedTypes.entrySet()) {
+                    FieldDefinition field = entry.getKey();
+                    DataType fieldType = entry.getValue();
+
+                    if (field.offset >= 0 && hasOffsetsFinal) {
+                        // Place field at explicit offset
+                        struct.replaceAtOffset(field.offset, fieldType,
+                            fieldType.getLength(), field.name, "");
+                    } else {
+                        // Append to end
+                        struct.add(fieldType, fieldType.getLength(), field.name, "");
+                    }
+                }
+
+                if (minSize > 0) {
+                    String clipError = validateStructResize(struct, minSize, false);
+                    if (clipError != null) {
+                        throw new TxRejection("size_clips_fields", clipError, "size", minSize);
+                    }
+                    if (struct.getLength() != minSize) {
+                        struct.setLength(minSize);
+                    }
+                }
+
+                DataType createdStruct = dtm.addDataType(struct, null);
+                if (!name.equals(createdStruct.getName())) {
+                    throw new TxRejection("name_conflict", "Structure '" + name
+                            + "' conflicts with an existing type (would be created as '"
+                            + createdStruct.getName() + "'); nothing was changed", "name", name);
+                }
+
+                Map<String, Object> extra = new LinkedHashMap<>();
+                extra.put("name", name);
+                extra.put("path", createdStruct.getPathName());
+                extra.put("field_count", fields.size());
+                extra.put("size", createdStruct.getLength());
+                if (replacedPath != null) {
+                    extra.put("replaced_path", replacedPath);
+                    extra.put("replaced_size", replacedSize);
+                }
+                Map<String, Object> out = JsonHelper.mapOf("success", true, "message",
+                        "Successfully created structure '" + name + "' with " + fields.size()
+                                + " fields, total size: " + createdStruct.getLength() + " bytes");
+                out.putAll(extra);
+                return Response.ok(out);
+            });
+        } catch (Exception e) {
+            Msg.error(this, "Error creating structure", e);
+            return txError(e, "Error creating structure");
+        }
     }
 
     // Backward compatibility overload
@@ -631,77 +735,76 @@ public class DataTypeService {
             @Param(value = "values", source = ParamSource.BODY, fieldsJson = true) String valuesJson,
             @Param(value = "size", source = ParamSource.BODY, defaultValue = "4") int size,
             @Param(value = "program", description = "Target program name", defaultValue = "") String programName) {
-        ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
-        if (pe.hasError()) return pe.error();
-        Program program = pe.program();
-
         if (name == null || name.isEmpty()) {
-            return Response.text("Enumeration name is required");
+            return rejected("name_required", "Enumeration name is required");
         }
 
         if (valuesJson == null || valuesJson.isEmpty()) {
-            return Response.text("Values JSON is required. " +
+            return rejected("invalid_values", "Values JSON is required. " +
                 "Expected format: {\"NAME\": 0, \"NAME2\": 1} or {\"NAME\": \"0\", \"NAME2\": \"1\"}");
         }
 
         if (size != 1 && size != 2 && size != 4 && size != 8) {
-            return Response.text("Invalid size. Must be 1, 2, 4, or 8 bytes");
+            return rejected("invalid_size", "Invalid size. Must be 1, 2, 4, or 8 bytes", "size", size);
         }
 
+        final Map<String, Long> values;
         try {
             // Parse the values JSON (supports int, string, and hex formats)
-            Map<String, Long> values = parseValuesJson(valuesJson);
-
-            if (values.isEmpty()) {
-                return Response.text("No valid enum values could be parsed from: " + valuesJson +
-                    ". Expected format: {\"NAME\": 0, \"NAME2\": 1} or {\"NAME\": \"0\", \"NAME2\": \"1\"} " +
-                    "or {\"NAME\": \"0xFF\"}. Values must be integers (not floats or arbitrary strings).");
-            }
-
-            DataTypeManager dtm = program.getDataTypeManager();
-
-            // Check if enum already exists
-            DataType existingType = dtm.getDataType("/" + name);
-            if (existingType != null) {
-                return Response.text("Enumeration with name '" + name + "' already exists");
-            }
-
-            // Create the enumeration under the injected threading strategy so the
-            // mutation runs on the EDT (GUI) or under the global write lock (headless)
-            // with transaction commit/rollback handled centrally.
-            try {
-                return threadingStrategy.executeWrite(program, "Create Enumeration: " + name, () -> {
-                    ghidra.program.model.data.EnumDataType enumDt =
-                        new ghidra.program.model.data.EnumDataType(name, size);
-
-                    for (Map.Entry<String, Long> entry : values.entrySet()) {
-                        enumDt.add(entry.getKey(), entry.getValue());
-                    }
-
-                    // Add the enumeration to the data type manager
-                    dtm.addDataType(enumDt, null);
-
-                    // Validate enum member naming (UPPERCASE_SNAKE_CASE)
-                    List<String> enumWarnings = new ArrayList<>();
-                    for (String memberName : values.keySet()) {
-                        enumWarnings.addAll(NamingConventions.validateEnumMemberName(memberName));
-                    }
-
-                    Map<String, Object> resultMap = new LinkedHashMap<>();
-                    resultMap.put("status", "success");
-                    resultMap.put("message", "Successfully created enumeration '" + name + "' with " + values.size() +
-                                   " values, size: " + size + " bytes");
-                    if (!enumWarnings.isEmpty()) {
-                        resultMap.put("warnings", enumWarnings);
-                    }
-                    return Response.ok(resultMap);
-                });
-            } catch (Exception e) {
-                return Response.err("Error creating enumeration: " + e.getMessage());
-            }
-
+            values = parseValuesJson(valuesJson);
         } catch (Exception e) {
-            return Response.err("Error parsing values JSON: " + e.getMessage());
+            return rejected("invalid_values", "Error parsing values JSON: " + e.getMessage());
+        }
+
+        if (values.isEmpty()) {
+            return rejected("invalid_values", "No valid enum values could be parsed from: " + valuesJson +
+                ". Expected format: {\"NAME\": 0, \"NAME2\": 1} or {\"NAME\": \"0\", \"NAME2\": \"1\"} " +
+                "or {\"NAME\": \"0xFF\"}. Values must be integers (not floats or arbitrary strings).");
+        }
+
+        ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
+        if (pe.hasError()) return pe.error();
+        Program program = pe.program();
+        DataTypeManager dtm = program.getDataTypeManager();
+
+        // Check if enum already exists
+        if (dtm.getDataType("/" + name) != null) {
+            return rejected("already_exists", "Enumeration with name '" + name + "' already exists",
+                    "name", name);
+        }
+
+        // The mutation runs on the EDT (GUI) or under the global write lock (headless);
+        // any exception rolls the transaction back.
+        try {
+            return threadingStrategy.executeWrite(program, "Create Enumeration: " + name, () -> {
+                ghidra.program.model.data.EnumDataType enumDt =
+                    new ghidra.program.model.data.EnumDataType(name, size);
+
+                for (Map.Entry<String, Long> entry : values.entrySet()) {
+                    enumDt.add(entry.getKey(), entry.getValue());
+                }
+
+                dtm.addDataType(enumDt, null);
+
+                // Validate enum member naming (UPPERCASE_SNAKE_CASE)
+                List<String> enumWarnings = new ArrayList<>();
+                for (String memberName : values.keySet()) {
+                    enumWarnings.addAll(NamingConventions.validateEnumMemberName(memberName));
+                }
+
+                Map<String, Object> resultMap = new LinkedHashMap<>();
+                resultMap.put("success", true);
+                resultMap.put("status", "success");
+                resultMap.put("name", name);
+                resultMap.put("message", "Successfully created enumeration '" + name + "' with " + values.size() +
+                               " values, size: " + size + " bytes");
+                if (!enumWarnings.isEmpty()) {
+                    resultMap.put("warnings", enumWarnings);
+                }
+                return Response.ok(resultMap);
+            });
+        } catch (Exception e) {
+            return txError(e, "Error creating enumeration");
         }
     }
 
@@ -710,79 +813,6 @@ public class DataTypeService {
         return createEnum(name, valuesJson, size, null);
     }
 
-    /**
-     * Create a union data type with simplified approach for testing
-     */
-    public Response createUnionSimple(String name, Object fieldsObj) {
-        // Even simpler test - don't access any Ghidra APIs
-        if (name == null || name.isEmpty()) return Response.text("Union name is required");
-        if (fieldsObj == null) return Response.text("Fields are required");
-
-        return Response.text("Union endpoint test successful - name: " + name);
-    }
-
-    /**
-     * Create a union data type directly from fields object
-     */
-    @SuppressWarnings("unchecked")
-    public Response createUnionDirect(String name, Object fieldsObj, String programName) {
-        ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
-        if (pe.hasError()) return pe.error();
-        Program program = pe.program();
-        if (name == null || name.isEmpty()) return Response.text("Union name is required");
-        if (fieldsObj == null) return Response.text("Fields are required");
-
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
-
-        try {
-            threadingStrategy.executeWrite(program, "Create union", () -> {
-                DataTypeManager dtm = program.getDataTypeManager();
-                UnionDataType union = new UnionDataType(name);
-
-                // Handle fields object directly (should be a List of Maps)
-                if (fieldsObj instanceof java.util.List) {
-                    java.util.List<Object> fieldsList = (java.util.List<Object>) fieldsObj;
-
-                    for (Object fieldObj : fieldsList) {
-                        if (fieldObj instanceof java.util.Map) {
-                            java.util.Map<String, Object> fieldMap = (java.util.Map<String, Object>) fieldObj;
-
-                            String fieldName = (String) fieldMap.get("name");
-                            String fieldType = (String) fieldMap.get("type");
-
-                            if (fieldName != null && fieldType != null) {
-                                DataType dt = ServiceUtils.findDataTypeByNameInAllCategories(dtm, fieldType);
-                                if (dt != null) {
-                                    union.add(dt, fieldName, null);
-                                    result.append("Added field: ").append(fieldName).append(" (").append(fieldType).append(")\n");
-                                } else {
-                                    result.append("Warning: Data type not found for field ").append(fieldName).append(": ").append(fieldType).append("\n");
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    result.append("Invalid fields format - expected list of field objects");
-                    return null;
-                }
-
-                dtm.addDataType(union, DataTypeConflictHandler.REPLACE_HANDLER);
-                result.append("Union '").append(name).append("' created successfully with ").append(union.getNumComponents()).append(" fields");
-                success.set(true);
-                return null;
-            });
-        } catch (Exception e) {
-            result.append("Error creating union: ").append(e.getMessage());
-        }
-
-        return Response.text(result.toString());
-    }
-
-    // Backward compatibility overload
-    public Response createUnionDirect(String name, Object fieldsObj) {
-        return createUnionDirect(name, fieldsObj, null);
-    }
 
     /**
      * Create a union data type (legacy method)
@@ -795,47 +825,50 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (name == null || name.isEmpty()) return Response.text("Union name is required");
-        if (fieldsJson == null || fieldsJson.isEmpty()) return Response.text("Fields JSON is required");
-
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
-
-        try {
-            threadingStrategy.executeWrite(program, "Create union", () -> {
-                DataTypeManager dtm = program.getDataTypeManager();
-                UnionDataType union = new UnionDataType(name);
-
-                // Parse fields from JSON using the same method as structs
-                List<FieldDefinition> fields = parseFieldsJson(fieldsJson);
-
-                if (fields.isEmpty()) {
-                    result.append(badFieldsFormatHint(
-                            "No valid fields parsed — every field must have name and type"));
-                    return null;
-                }
-
-                // Process each field for the union (use resolveDataType like structs do)
-                for (FieldDefinition field : fields) {
-                    DataType dt = ServiceUtils.resolveDataType(dtm, field.type);
-                    if (dt != null) {
-                        union.add(dt, field.name, null);
-                        result.append("Added field: ").append(field.name).append(" (").append(field.type).append(")\n");
-                    } else {
-                        result.append("Warning: Data type not found for field ").append(field.name).append(": ").append(field.type).append("\n");
-                    }
-                }
-
-                dtm.addDataType(union, DataTypeConflictHandler.REPLACE_HANDLER);
-                result.append("Union '").append(name).append("' created successfully with ").append(union.getNumComponents()).append(" fields");
-                success.set(true);
-                return null;
-            });
-        } catch (Exception e) {
-            result.append("Error creating union: ").append(e.getMessage());
+        if (name == null || name.isEmpty()) return rejected("name_required", "Union name is required");
+        if (fieldsJson == null || fieldsJson.isEmpty()) {
+            return rejected("invalid_fields", "Fields JSON is required");
         }
 
-        return Response.text(result.toString());
+        final List<FieldDefinition> fields;
+        try {
+            fields = parseFieldsJson(fieldsJson);
+        } catch (IllegalArgumentException e) {
+            return rejected("invalid_fields", badFieldsFormatHint(e.getMessage()));
+        }
+        if (fields.isEmpty()) {
+            return rejected("invalid_fields", badFieldsFormatHint(
+                    "No valid fields parsed — every field must have name and type"));
+        }
+
+        DataTypeManager dtm = program.getDataTypeManager();
+
+        // Resolve every field before writing so an unknown type never yields a partial union.
+        Map<FieldDefinition, DataType> resolved = new LinkedHashMap<>();
+        for (FieldDefinition field : fields) {
+            DataType dt = ServiceUtils.resolveDataType(dtm, field.type);
+            if (dt == null) {
+                return rejected("unknown_field_type", "Data type not found for field "
+                        + field.name + ": " + field.type, "field", field.name, "type_name", field.type);
+            }
+            resolved.put(field, dt);
+        }
+
+        try {
+            return threadingStrategy.executeWrite(program, "Create union: " + name, () -> {
+                UnionDataType union = new UnionDataType(name);
+                for (Map.Entry<FieldDefinition, DataType> entry : resolved.entrySet()) {
+                    union.add(entry.getValue(), entry.getKey().name, null);
+                }
+                DataType added = dtm.addDataType(union, DataTypeConflictHandler.REPLACE_HANDLER);
+                return written("Union '" + name + "' created successfully with "
+                        + union.getNumComponents() + " fields",
+                        "name", name, "path", added.getPathName(),
+                        "field_count", union.getNumComponents(), "size", added.getLength());
+            });
+        } catch (Exception e) {
+            return txError(e, "Error creating union");
+        }
     }
 
     // Backward compatibility overload
@@ -854,37 +887,29 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (name == null || name.isEmpty()) return Response.text("Typedef name is required");
-        if (baseType == null || baseType.isEmpty()) return Response.text("Base type is required");
+        if (name == null || name.isEmpty()) return rejected("name_required", "Typedef name is required");
+        if (baseType == null || baseType.isEmpty()) return rejected("base_type_required", "Base type is required");
 
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
+        DataTypeManager dtm = program.getDataTypeManager();
 
-        try {
-            threadingStrategy.executeWrite(program, "Create typedef", () -> {
-                DataTypeManager dtm = program.getDataTypeManager();
-                DataType base = null;
-
-                // Delegate to resolveDataType which handles pointer chains (int**),
-                // arrays (type[N]), well-known C types, and DTM lookups recursively.
-                base = ServiceUtils.resolveDataType(dtm, baseType);
-                if (base == null) {
-                    result.append("Could not resolve base type: ").append(baseType);
-                    return null;
-                }
-
-                TypedefDataType typedef = new TypedefDataType(name, base);
-                dtm.addDataType(typedef, DataTypeConflictHandler.REPLACE_HANDLER);
-
-                result.append("Typedef '").append(name).append("' created as alias for '").append(baseType).append("'");
-                success.set(true);
-                return null;
-            });
-        } catch (Exception e) {
-            result.append("Error creating typedef: ").append(e.getMessage());
+        // Delegate to resolveDataType which handles pointer chains (int**),
+        // arrays (type[N]), well-known C types, and DTM lookups recursively.
+        final DataType base = ServiceUtils.resolveDataType(dtm, baseType);
+        if (base == null) {
+            return rejected("unknown_base_type", "Could not resolve base type: " + baseType,
+                    "type_name", baseType);
         }
 
-        return Response.text(result.toString());
+        try {
+            return threadingStrategy.executeWrite(program, "Create typedef", () -> {
+                TypedefDataType typedef = new TypedefDataType(name, base);
+                DataType added = dtm.addDataType(typedef, DataTypeConflictHandler.REPLACE_HANDLER);
+                return written("Typedef '" + name + "' created as alias for '" + baseType + "'",
+                        "name", name, "path", added.getPathName(), "base_type", baseType);
+            });
+        } catch (Exception e) {
+            return txError(e, "Error creating typedef");
+        }
     }
 
     // Backward compatibility overload
@@ -903,35 +928,28 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (sourceType == null || sourceType.isEmpty()) return Response.text("Source type is required");
-        if (newName == null || newName.isEmpty()) return Response.text("New name is required");
+        if (sourceType == null || sourceType.isEmpty()) return rejected("source_type_required", "Source type is required");
+        if (newName == null || newName.isEmpty()) return rejected("new_name_required", "New name is required");
 
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
-
-        try {
-            threadingStrategy.executeWrite(program, "Clone data type", () -> {
-                DataTypeManager dtm = program.getDataTypeManager();
-                DataType source = ServiceUtils.findDataTypeByNameInAllCategories(dtm, sourceType);
-
-                if (source == null) {
-                    result.append("Source type not found: ").append(sourceType);
-                    return null;
-                }
-
-                DataType cloned = source.clone(dtm);
-                cloned.setName(newName);
-
-                dtm.addDataType(cloned, DataTypeConflictHandler.REPLACE_HANDLER);
-                result.append("Data type '").append(sourceType).append("' cloned as '").append(newName).append("'");
-                success.set(true);
-                return null;
-            });
-        } catch (Exception e) {
-            result.append("Error cloning data type: ").append(e.getMessage());
+        DataTypeManager dtm = program.getDataTypeManager();
+        final DataType source = ServiceUtils.findDataTypeByNameInAllCategories(dtm, sourceType);
+        if (source == null) {
+            return rejected("source_not_found", "Source type not found: " + sourceType,
+                    "type_name", sourceType);
         }
 
-        return Response.text(result.toString());
+        try {
+            return threadingStrategy.executeWrite(program, "Clone data type", () -> {
+                DataType cloned = source.copy(dtm);
+                cloned.setName(newName);
+
+                DataType added = dtm.addDataType(cloned, DataTypeConflictHandler.REPLACE_HANDLER);
+                return written("Data type '" + sourceType + "' cloned as '" + newName + "'",
+                        "source_type", sourceType, "name", newName, "path", added.getPathName());
+            });
+        } catch (Exception e) {
+            return txError(e, "Error cloning data type");
+        }
     }
 
     // Backward compatibility overload
@@ -951,40 +969,35 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (baseType == null || baseType.isEmpty()) return Response.text("Base type is required");
-        if (length <= 0) return Response.text("Array length must be positive");
+        if (baseType == null || baseType.isEmpty()) return rejected("base_type_required", "Base type is required");
+        if (length <= 0) return rejected("invalid_length", "Array length must be positive", "length", length);
 
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
+        DataTypeManager dtm = program.getDataTypeManager();
+        final DataType baseDataType = ServiceUtils.resolveDataType(dtm, baseType);
+        if (baseDataType == null) {
+            return rejected("unknown_base_type", "Base data type not found: " + baseType,
+                    "type_name", baseType);
+        }
+        boolean named = name != null && !name.isEmpty();
 
         try {
-            threadingStrategy.executeWrite(program, "Create array type", () -> {
-                DataTypeManager dtm = program.getDataTypeManager();
-                DataType baseDataType = ServiceUtils.resolveDataType(dtm, baseType);
-
-                if (baseDataType == null) {
-                    result.append("Base data type not found: ").append(baseType);
-                    return null;
-                }
-
+            return threadingStrategy.executeWrite(program, "Create array type", () -> {
                 ArrayDataType arrayType = new ArrayDataType(baseDataType, length, baseDataType.getLength());
 
-                if (name != null && !name.isEmpty()) {
+                if (named) {
                     arrayType.setName(name);
                 }
 
                 DataType addedType = dtm.addDataType(arrayType, DataTypeConflictHandler.REPLACE_HANDLER);
 
-                result.append("Successfully created array type: ").append(addedType.getName())
-                      .append(" (").append(baseType).append("[").append(length).append("])");
-                success.set(true);
-                return null;
+                return written("Successfully created array type: " + addedType.getName()
+                        + " (" + baseType + "[" + length + "])",
+                        "name", addedType.getName(), "path", addedType.getPathName(),
+                        "base_type", baseType, "length", length, "size", addedType.getLength());
             });
         } catch (Exception e) {
-            result.append("Error creating array type: ").append(e.getMessage());
+            return txError(e, "Error creating array type");
         }
-
-        return Response.text(result.toString());
     }
 
     // Backward compatibility overload
@@ -1003,48 +1016,43 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (baseType == null || baseType.isEmpty()) return Response.text("Base type is required");
+        if (baseType == null || baseType.isEmpty()) return rejected("base_type_required", "Base type is required");
 
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
+        DataTypeManager dtm = program.getDataTypeManager();
+        DataType resolvedBase;
+        if ("void".equals(baseType)) {
+            resolvedBase = dtm.getDataType("/void");
+            if (resolvedBase == null) {
+                resolvedBase = VoidDataType.dataType;
+            }
+        } else {
+            resolvedBase = ServiceUtils.resolveDataType(dtm, baseType);
+        }
+        if (resolvedBase == null) {
+            return rejected("unknown_base_type", "Base data type not found: " + baseType,
+                    "type_name", baseType);
+        }
+        final DataType baseDataType = resolvedBase;
+        boolean named = name != null && !name.isEmpty();
 
         try {
-            threadingStrategy.executeWrite(program, "Create pointer type", () -> {
-                DataTypeManager dtm = program.getDataTypeManager();
-                DataType baseDataType = null;
-
-                if ("void".equals(baseType)) {
-                    baseDataType = dtm.getDataType("/void");
-                    if (baseDataType == null) {
-                        baseDataType = VoidDataType.dataType;
-                    }
-                } else {
-                    baseDataType = ServiceUtils.resolveDataType(dtm, baseType);
-                }
-
-                if (baseDataType == null) {
-                    result.append("Base data type not found: ").append(baseType);
-                    return null;
-                }
-
+            return threadingStrategy.executeWrite(program, "Create pointer type", () -> {
                 PointerDataType pointerType = new PointerDataType(baseDataType);
 
-                if (name != null && !name.isEmpty()) {
+                if (named) {
                     pointerType.setName(name);
                 }
 
                 DataType addedType = dtm.addDataType(pointerType, DataTypeConflictHandler.REPLACE_HANDLER);
 
-                result.append("Successfully created pointer type: ").append(addedType.getName())
-                      .append(" (").append(baseType).append("*)");
-                success.set(true);
-                return null;
+                return written("Successfully created pointer type: " + addedType.getName()
+                        + " (" + baseType + "*)",
+                        "name", addedType.getName(), "path", addedType.getPathName(),
+                        "base_type", baseType, "size", addedType.getLength());
             });
         } catch (Exception e) {
-            result.append("Error creating pointer type: ").append(e.getMessage());
+            return txError(e, "Error creating pointer type");
         }
-
-        return Response.text(result.toString());
     }
 
     // Backward compatibility overload
@@ -1064,68 +1072,92 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (name == null || name.isEmpty()) return Response.text("Function name is required");
-        if (returnType == null || returnType.isEmpty()) return Response.text("Return type is required");
+        if (name == null || name.isEmpty()) return rejected("name_required", "Function name is required");
+        if (returnType == null || returnType.isEmpty()) return rejected("return_type_required", "Return type is required");
 
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
+        DataTypeManager dtm = program.getDataTypeManager();
+
+        final DataType returnDataType = ServiceUtils.resolveDataType(dtm, returnType);
+        if (returnDataType == null) {
+            return rejected("unknown_return_type", "Return type not found: " + returnType,
+                    "type_name", returnType);
+        }
+
+        final List<ParameterDefinition> params;
+        try {
+            params = parseSignatureParameters(dtm, parametersJson);
+        } catch (IllegalArgumentException e) {
+            return rejected("invalid_parameters", e.getMessage());
+        }
 
         try {
-            threadingStrategy.executeWrite(program, "Create function signature", () -> {
-                DataTypeManager dtm = program.getDataTypeManager();
-
-                // Resolve return type
-                DataType returnDataType = ServiceUtils.resolveDataType(dtm, returnType);
-                if (returnDataType == null) {
-                    result.append("Return type not found: ").append(returnType);
-                    return null;
-                }
-
-                // Create function definition
+            return threadingStrategy.executeWrite(program, "Create function signature", () -> {
                 FunctionDefinitionDataType funcDef = new FunctionDefinitionDataType(name);
                 funcDef.setReturnType(returnDataType);
-
-                // Parse parameters if provided
-                if (parametersJson != null && !parametersJson.isEmpty()) {
-                    try {
-                        // Simple JSON parsing for parameters
-                        String[] paramPairs = parametersJson.replace("[", "").replace("]", "")
-                                                           .replace("{", "").replace("}", "")
-                                                           .split(",");
-
-                        List<ParameterDefinition> params = new ArrayList<>();
-                        for (String paramPair : paramPairs) {
-                            if (paramPair.trim().isEmpty()) continue;
-
-                            String[] parts = paramPair.split(":");
-                            if (parts.length >= 2) {
-                                String paramType = parts[1].replace("\"", "").trim();
-                                DataType paramDataType = ServiceUtils.resolveDataType(dtm, paramType);
-                                if (paramDataType != null) {
-                                    params.add(new ParameterDefinitionImpl(null, paramDataType, null));
-                                }
-                            }
-                        }
-                        if (!params.isEmpty()) {
-                            funcDef.setArguments(params.toArray(new ParameterDefinition[0]));
-                        }
-                    } catch (Exception e) {
-                        // If JSON parsing fails, continue without parameters
-                        result.append("Warning: Could not parse parameters, continuing without them. ");
-                    }
+                if (!params.isEmpty()) {
+                    funcDef.setArguments(params.toArray(new ParameterDefinition[0]));
                 }
 
                 DataType addedFuncDef = dtm.addDataType(funcDef, DataTypeConflictHandler.REPLACE_HANDLER);
-
-                result.append("Successfully created function signature: ").append(addedFuncDef.getName());
-                success.set(true);
-                return null;
+                return written("Successfully created function signature: " + addedFuncDef.getName(),
+                        "name", addedFuncDef.getName(), "path", addedFuncDef.getPathName(),
+                        "parameter_count", params.size());
             });
         } catch (Exception e) {
-            result.append("Error creating function signature: ").append(e.getMessage());
+            return txError(e, "Error creating function signature");
         }
+    }
 
-        return Response.text(result.toString());
+    /**
+     * Parse function-signature parameters: a JSON object {"name": "type"}, or a JSON array of
+     * {"name": ..., "type": ...} objects / bare type strings. Unresolvable types or malformed
+     * JSON are refused rather than silently dropped.
+     */
+    private static List<ParameterDefinition> parseSignatureParameters(DataTypeManager dtm, String parametersJson) {
+        List<ParameterDefinition> params = new ArrayList<>();
+        if (parametersJson == null || parametersJson.trim().isEmpty()) {
+            return params;
+        }
+        com.google.gson.JsonElement root;
+        try {
+            root = com.google.gson.JsonParser.parseString(parametersJson.trim());
+        } catch (com.google.gson.JsonParseException e) {
+            throw new IllegalArgumentException("parameters must be valid JSON: " + e.getMessage());
+        }
+        if (root.isJsonObject()) {
+            for (Map.Entry<String, com.google.gson.JsonElement> entry : root.getAsJsonObject().entrySet()) {
+                params.add(signatureParameter(dtm, entry.getKey(), entry.getValue()));
+            }
+        } else if (root.isJsonArray()) {
+            for (com.google.gson.JsonElement element : root.getAsJsonArray()) {
+                if (element.isJsonObject()) {
+                    com.google.gson.JsonObject obj = element.getAsJsonObject();
+                    com.google.gson.JsonElement type = obj.has("type") ? obj.get("type") : obj.get("data_type");
+                    com.google.gson.JsonElement pname = obj.get("name");
+                    params.add(signatureParameter(dtm,
+                            pname != null && pname.isJsonPrimitive() ? pname.getAsString() : null, type));
+                } else {
+                    params.add(signatureParameter(dtm, null, element));
+                }
+            }
+        } else {
+            throw new IllegalArgumentException(
+                    "parameters must be a JSON object {\"name\":\"type\"} or array of {name,type} objects");
+        }
+        return params;
+    }
+
+    private static ParameterDefinition signatureParameter(DataTypeManager dtm, String paramName,
+                                                          com.google.gson.JsonElement typeElement) {
+        if (typeElement == null || !typeElement.isJsonPrimitive()) {
+            throw new IllegalArgumentException("Parameter '" + paramName + "' needs a type string");
+        }
+        String typeName = typeElement.getAsString().trim();
+        DataType dt = ServiceUtils.resolveDataType(dtm, typeName);
+        if (dt == null) {
+            throw new IllegalArgumentException("Parameter type not found: " + typeName);
+        }
+        return new ParameterDefinitionImpl(paramName, dt, null);
     }
 
     // Backward compatibility overload
@@ -1159,26 +1191,28 @@ public class DataTypeService {
         Program program = pe.program();
 
         if (addressStr == null || addressStr.isEmpty()) {
-            return Response.text("Address is required");
+            return rejected("address_required", "Address is required");
         }
 
         if (typeName == null || typeName.isEmpty()) {
-            return Response.text("Data type name is required");
+            return rejected("type_name_required", "Data type name is required");
         }
 
         try (AutoCloseable scopedMode = NamingPolicy.getInstance().scopedRequestMode(strictModeArg)) {
             Address address = ServiceUtils.parseAddress(program, addressStr);
             if (address == null) {
-                return Response.text(ServiceUtils.getLastParseError());
+                return rejected("invalid_address", String.valueOf(ServiceUtils.getLastParseError()),
+                        "address", addressStr);
             }
 
             DataTypeManager dtm = program.getDataTypeManager();
             DataType dataType = ServiceUtils.resolveDataType(dtm, typeName);
 
             if (dataType == null) {
-                return Response.text("ERROR: Unknown data type: " + typeName + ". " +
+                return rejected("unknown_type", "Unknown data type: " + typeName + ". " +
                        "For arrays, use syntax 'basetype[count]' (e.g., 'dword[10]'). " +
-                       "Or create the type first using create_struct, create_enum, or mcp_ghidra_create_array_type.");
+                       "Or create the type first using create_struct, create_enum, or mcp_ghidra_create_array_type.",
+                       "type_name", typeName);
             }
 
             Listing listing = program.getListing();
@@ -1186,7 +1220,8 @@ public class DataTypeService {
 
             // Check if address is in a valid memory block
             if (!program.getMemory().contains(address)) {
-                return Response.text("Address is not in program memory: " + addressStr);
+                return rejected("address_not_in_memory", "Address is not in program memory: " + addressStr,
+                        "address", addressStr);
             }
 
             // Hungarian-vs-name cross-check (option A enforcement gate).
@@ -1208,6 +1243,7 @@ public class DataTypeService {
                             NamingConventions.checkGlobalNameQuality(existingName, typeName);
                     if (!preCheckResult.ok && "prefix_type_mismatch".equals(preCheckResult.issue)) {
                         Map<String, Object> rejection = JsonHelper.mapOf(
+                                "success", false,
                                 "status", "rejected",
                                 "error", "prefix_type_mismatch",
                                 "address", addressStr,
@@ -1228,8 +1264,8 @@ public class DataTypeService {
             }
 
             // Apply the data type under the injected threading strategy so the
-            // mutation runs on the EDT (GUI) or under the global write lock (headless)
-            // with transaction commit/rollback handled centrally.
+            // mutation runs on the EDT (GUI) or under the global write lock
+            // (headless) with transaction commit/rollback handled centrally.
             try {
                 return threadingStrategy.executeWrite(program, "Apply Data Type: " + typeName, () -> {
                     // Clear existing code/data if requested
@@ -1253,25 +1289,29 @@ public class DataTypeService {
                                                      expectedSize, actualSize, addressStr));
                     }
 
-                    String resultText = "Successfully applied data type '" + typeName + "' at " +
-                                   addressStr + " (size: " + actualSize + " bytes)";
-
+                    Map<String, Object> out = JsonHelper.mapOf(
+                            "success", true,
+                            "message", "Successfully applied data type '" + typeName + "' at "
+                                    + addressStr + " (size: " + actualSize + " bytes)",
+                            "address", address.toString(),
+                            "type_name", typeName,
+                            "size", actualSize,
+                            "expected_size", expectedSize);
                     // Add value information if available
                     if (data != null && data.getValue() != null) {
-                        resultText += "\nValue: " + data.getValue().toString();
+                        out.put("value", data.getValue().toString());
                     }
-                    for (String warning : enforcementWarnings) {
-                        resultText += "\nWarning: " + warning;
+                    if (!enforcementWarnings.isEmpty()) {
+                        out.put("warnings", enforcementWarnings);
                     }
-
-                    return Response.text(resultText);
+                    return Response.ok(out);
                 });
             } catch (Exception e) {
-                return Response.err("Error applying data type: " + e.getMessage());
+                return txError(e, "Error applying data type");
             }
 
         } catch (Exception e) {
-            return Response.err("Error processing request: " + e.getMessage());
+            return failed("request_failed", "Error processing request: " + e.getMessage());
         }
     }
 
@@ -1297,48 +1337,47 @@ public class DataTypeService {
             @Param(value = "resolve_demangler_duplicate", source = ParamSource.BODY, defaultValue = "false",
                    description = "If delete fails, attempt resolve_duplicate_type to remove a /Demangler size-1 stub when a larger same-named type exists.") boolean resolveDemanglerDuplicate,
             @Param(value = "program", description = "Target program name", defaultValue = "") String programName) {
-        if (typeName == null || typeName.isEmpty()) return Response.text("Type name is required");
+        if (typeName == null || typeName.isEmpty()) return rejected("type_name_required", "Type name is required");
 
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
 
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
-
+        Response outcome;
         try {
-            threadingStrategy.executeWrite(program, "Delete data type", () -> {
+            outcome = threadingStrategy.executeWrite(program, "Delete data type", () -> {
                 DataTypeManager dtm = program.getDataTypeManager();
                 DataType dataType = ServiceUtils.findDataTypeByNameInAllCategories(dtm, typeName);
 
                 if (dataType == null) {
-                    result.append("Data type not found: ").append(typeName);
-                    return null;
+                    return rejected("type_not_found", "Data type not found: " + typeName,
+                            "type_name", typeName);
                 }
 
-                // Check if type is in use (simplified check)
-                // Note: Ghidra will prevent deletion if type is in use during remove operation
-
-                boolean deleted = dtm.remove(dataType, null);
-                if (deleted) {
-                    result.append("Data type '").append(typeName).append("' deleted successfully");
-                    success.set(true);
-                } else {
-                    result.append("Failed to delete data type '").append(typeName)
-                            .append("' (may be in use). Try resolve_duplicate_type if a /Demangler 1-byte stub blocks a full struct.");
+                String path = dataType.getPathName();
+                // Ghidra refuses removal of types it cannot delete; report that as a rejection.
+                if (dtm.remove(dataType, null)) {
+                    return written("Data type '" + typeName + "' deleted successfully",
+                            "type_name", typeName, "path", path);
                 }
-                return null;
+                return rejected("delete_refused", "Failed to delete data type '" + typeName
+                        + "' (may be in use). Try resolve_duplicate_type if a /Demangler 1-byte stub blocks a full struct.",
+                        "type_name", typeName, "path", path);
             });
         } catch (Exception e) {
-            result.append("Error deleting data type: ").append(e.getMessage());
+            outcome = txError(e, "Error deleting data type");
         }
 
-        if (!success.get() && resolveDemanglerDuplicate) {
+        if (!isSuccess(outcome) && resolveDemanglerDuplicate) {
             Response resolved = resolveDuplicateType(typeName, true, programName);
-            return Response.text(result.toString() + "\n" + resolved.toJson());
+            if (isSuccess(resolved)) {
+                return resolved;
+            }
+            return rejected("delete_refused", messageOf(outcome) + " Resolve attempt: " + messageOf(resolved),
+                    "type_name", typeName);
         }
 
-        return Response.text(result.toString());
+        return outcome;
     }
 
     // Backward compatibility overload
@@ -1364,27 +1403,29 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (structName == null || structName.isEmpty()) return Response.text("Structure name is required");
+        if (structName == null || structName.isEmpty()) return rejected("struct_name_required", "Structure name is required");
         if ((fieldName == null || fieldName.isEmpty()) && (newName == null || newName.isEmpty())) {
-            return Response.text("Field name or offset is required");
+            return rejected("field_required", "Field name or offset is required");
+        }
+        boolean changeType = newType != null && !newType.isEmpty();
+        boolean changeName = newName != null && !newName.isEmpty();
+        if (!changeType && !changeName) {
+            return rejected("no_change_requested", "Provide new_type and/or new_name; nothing to modify");
         }
 
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
-
         try {
-            threadingStrategy.executeWrite(program, "Modify struct field", () -> {
+            return threadingStrategy.executeWrite(program, "Modify struct field", () -> {
                 DataTypeManager dtm = program.getDataTypeManager();
                 DataType dataType = ServiceUtils.findDataTypeByNameInAllCategories(dtm, structName);
 
                 if (dataType == null) {
-                    result.append("Structure not found: ").append(structName);
-                    return null;
+                    return rejected("struct_not_found", "Structure not found: " + structName,
+                            "struct_name", structName);
                 }
 
                 if (!(dataType instanceof Structure)) {
-                    result.append("Data type '").append(structName).append("' is not a structure");
-                    return null;
+                    return rejected("not_a_structure", "Data type '" + structName + "' is not a structure",
+                            "struct_name", structName);
                 }
 
                 Structure struct = (Structure) dataType;
@@ -1392,19 +1433,21 @@ public class DataTypeService {
 
                 // Support offset-based lookup: "offset:16" or "offset:0x10"
                 if (fieldName != null && fieldName.startsWith("offset:")) {
+                    int targetOffset;
                     try {
                         String offsetStr = fieldName.substring(7).trim();
-                        int targetOffset = offsetStr.startsWith("0x") || offsetStr.startsWith("0X")
+                        targetOffset = offsetStr.startsWith("0x") || offsetStr.startsWith("0X")
                                 ? Integer.parseInt(offsetStr.substring(2), 16)
                                 : Integer.parseInt(offsetStr);
-                        targetComponent = struct.getComponentAt(targetOffset);
-                        if (targetComponent == null) {
-                            result.append("No field at offset ").append(targetOffset).append(" in structure '").append(structName).append("'");
-                            return null;
-                        }
                     } catch (NumberFormatException e) {
-                        result.append("Invalid offset format: ").append(fieldName).append(". Use 'offset:16' or 'offset:0x10'");
-                        return null;
+                        return rejected("invalid_offset", "Invalid offset format: " + fieldName
+                                + ". Use 'offset:16' or 'offset:0x10'", "field_name", fieldName);
+                    }
+                    targetComponent = struct.getComponentAt(targetOffset);
+                    if (targetComponent == null) {
+                        return rejected("field_not_found", "No field at offset " + targetOffset
+                                + " in structure '" + structName + "'",
+                                "struct_name", structName, "offset", targetOffset);
                     }
                 } else {
                     // Find by field name
@@ -1418,38 +1461,38 @@ public class DataTypeService {
                 }
 
                 if (targetComponent == null) {
-                    result.append("Field '").append(fieldName).append("' not found in structure '").append(structName)
-                            .append("'. For unnamed fields, use 'offset:N' (e.g., 'offset:16' or 'offset:0x10')");
-                    return null;
+                    return rejected("field_not_found", "Field '" + fieldName + "' not found in structure '"
+                            + structName + "'. For unnamed fields, use 'offset:N' (e.g., 'offset:16' or 'offset:0x10')",
+                            "struct_name", structName, "field_name", fieldName);
                 }
 
-                // If new type is specified, change the field type
-                if (newType != null && !newType.isEmpty()) {
-                    DataType newDataType = ServiceUtils.resolveDataType(dtm, newType);
+                // Resolve the new type before touching the structure.
+                DataType newDataType = null;
+                if (changeType) {
+                    newDataType = ServiceUtils.resolveDataType(dtm, newType);
                     if (newDataType == null) {
-                        result.append("New data type not found: ").append(newType);
-                        return null;
+                        return rejected("unknown_type", "New data type not found: " + newType,
+                                "type_name", newType);
                     }
                     struct.replace(targetComponent.getOrdinal(), newDataType, newDataType.getLength());
                 }
 
                 // If new name is specified, apply the configured field naming policy.
-                if (newName != null && !newName.isEmpty()) {
+                // An exception here rolls back the type change as well.
+                if (changeName) {
                     targetComponent = struct.getComponent(targetComponent.getOrdinal()); // Refresh component
                     String fieldTypeName = targetComponent.getDataType().getName();
                     String fixedName = NamingConventions.applyStructFieldNamingPolicy(newName, fieldTypeName);
                     targetComponent.setFieldName(fixedName);
                 }
 
-                result.append("Successfully modified field '").append(fieldName).append("' in structure '").append(structName).append("'");
-                success.set(true);
-                return null;
+                return written("Successfully modified field '" + fieldName + "' in structure '" + structName + "'",
+                        "struct_name", structName, "field_name", fieldName,
+                        "new_type", changeType ? newType : null, "new_name", changeName ? newName : null);
             });
         } catch (Exception e) {
-            result.append("Error modifying struct field: ").append(e.getMessage());
+            return txError(e, "Error modifying struct field");
         }
-
-        return Response.text(result.toString());
     }
 
     // Backward compatibility overload
@@ -1486,7 +1529,18 @@ public class DataTypeService {
                    description = "Existing structure type to embed by value.") String embeddedStruct,
             @Param(value = "program", defaultValue = "") String programName) {
         if (embeddedStruct == null || embeddedStruct.isEmpty()) {
-            return Response.text("embedded_struct is required");
+            return rejected("embedded_struct_required", "embedded_struct is required");
+        }
+        ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
+        if (pe.hasError()) return pe.error();
+        DataType embedded = ServiceUtils.resolveDataType(pe.program().getDataTypeManager(), embeddedStruct);
+        if (embedded == null) {
+            return rejected("unknown_type", "New data type not found: " + embeddedStruct,
+                    "type_name", embeddedStruct);
+        }
+        if (!(embedded instanceof Structure)) {
+            return rejected("not_a_structure", "Data type '" + embeddedStruct + "' is not a structure",
+                    "type_name", embeddedStruct);
         }
         return modifyStructField(parentStruct, fieldName, embeddedStruct, "", programName);
     }
@@ -1507,67 +1561,50 @@ public class DataTypeService {
             @Param(value = "program", defaultValue = "") String programName) {
 
         if (name == null || name.isEmpty()) {
-            return Response.err("name is required");
+            return rejected("name_required", "name is required");
         }
         if (newSize <= 0) {
-            return Response.err("new_size must be positive");
+            return rejected("invalid_size", "new_size must be positive", "new_size", newSize);
         }
 
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
 
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
-        final int[] oldLenOut = new int[1];
-
         try {
-            threadingStrategy.executeWrite(program, "Resize structure: " + name, () -> {
+            return threadingStrategy.executeWrite(program, "Resize structure: " + name, () -> {
                 DataTypeManager dtm = program.getDataTypeManager();
                 DataType dataType = ServiceUtils.findDataTypeByNameInAllCategories(dtm, name);
                 if (dataType == null) {
-                    result.append("Structure not found: ").append(name);
-                    return null;
+                    return rejected("struct_not_found", "Structure not found: " + name, "name", name);
                 }
                 if (!(dataType instanceof Structure)) {
-                    result.append("Data type '").append(name).append("' is not a structure");
-                    return null;
+                    return rejected("not_a_structure", "Data type '" + name + "' is not a structure",
+                            "name", name);
                 }
 
                 Structure struct = (Structure) dataType;
-                oldLenOut[0] = struct.getLength();
+                int oldLen = struct.getLength();
                 String clipError = validateStructResize(struct, newSize, force);
                 if (clipError != null) {
-                    result.append(clipError);
-                    return null;
+                    return rejected("would_clip_fields", clipError, "name", name,
+                            "old_size", oldLen, "new_size", newSize);
                 }
 
-                if (!preserveFields && force && newSize < oldLenOut[0]) {
+                if (!preserveFields && force && newSize < oldLen) {
                     clearStructComponentsFromOffset(struct, newSize);
                 }
 
                 struct.setLength(newSize);
-                success.set(true);
-                result.append("Resized '").append(name).append("' from ")
-                        .append(oldLenOut[0]).append(" to ").append(struct.getLength()).append(" bytes");
-                return null;
+                return written("Resized '" + name + "' from " + oldLen + " to " + struct.getLength() + " bytes",
+                        "status", "success", "name", name, "old_size", oldLen, "new_size", newSize);
             });
         } catch (IllegalArgumentException e) {
-            result.append("Resize failed: ").append(e.getMessage())
-                    .append(". Use force=true or recreate_struct with an explicit fields array.");
+            return failed("resize_failed", "Resize failed: " + e.getMessage()
+                    + ". Use force=true or recreate_struct with an explicit fields array.", "name", name);
         } catch (Exception e) {
-            result.append("Error resizing structure: ").append(e.getMessage());
+            return txError(e, "Error resizing structure");
         }
-
-        if (success.get()) {
-            return Response.ok(JsonHelper.mapOf(
-                    "status", "success",
-                    "name", name,
-                    "old_size", oldLenOut[0],
-                    "new_size", newSize,
-                    "message", result.toString()));
-        }
-        return result.length() > 0 ? Response.err(result.toString()) : Response.err("Failed to resize structure");
     }
 
     /**
@@ -1589,10 +1626,17 @@ public class DataTypeService {
             @Param(value = "program", defaultValue = "") String programName) {
 
         if (name == null || name.isEmpty()) {
-            return Response.err("name is required");
+            return rejected("name_required", "name is required");
         }
         if (fieldsJson == null || fieldsJson.isEmpty()) {
-            return Response.err(badFieldsFormatHint("fields JSON is required"));
+            return rejected("invalid_fields", badFieldsFormatHint("fields JSON is required"));
+        }
+        String fieldsTrimmed = fieldsJson.trim();
+        if (!fieldsTrimmed.startsWith("[") || !fieldsTrimmed.endsWith("]")) {
+            return rejected("invalid_fields", badFieldsFormatHint("fields parameter must be a JSON array"));
+        }
+        if (size < 0) {
+            return rejected("invalid_size", "size must not be negative", "size", size);
         }
 
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
@@ -1602,93 +1646,24 @@ public class DataTypeService {
         DataTypeManager dtm = program.getDataTypeManager();
         DataType existing = ServiceUtils.findDataTypeByNameInAllCategories(dtm, name);
 
-        // recreate_struct is inherently multi-step (delete -> create -> resize across
-        // separate transactions). To avoid permanently destroying the original type when
-        // a later step fails, capture a restorable deep copy BEFORE any destructive delete
-        // and re-add it if the create does not succeed.
-        DataType originalBackup = null;
-        boolean deletedOriginal = false;
-
+        // Delete, create and size padding all happen in ONE transaction inside
+        // createStructCore: any failure rolls back and the original type is untouched.
+        DataType replace = null;
         if (existing != null) {
             boolean stub = existing.getLength() <= 1;
             boolean demangler = isDemanglerPlaceholder(existing);
-            if (stub && (replacePlaceholder || demangler)) {
-                originalBackup = existing.copy(dtm);
-                StringBuilder stubMsg = new StringBuilder();
-                if (!deletePlaceholderType(program, existing, name, stubMsg)) {
-                    return Response.err("Could not remove placeholder before recreate: " + stubMsg);
-                }
-                deletedOriginal = true;
-            } else if (force) {
-                originalBackup = existing.copy(dtm);
-                AtomicBoolean deleted = new AtomicBoolean(false);
-                StringBuilder delMsg = new StringBuilder();
-                try {
-                    threadingStrategy.executeWrite(program, "Recreate struct delete", () -> {
-                        deleted.set(dtm.remove(existing, null));
-                        if (deleted.get()) {
-                            delMsg.append("Removed existing type before recreate");
-                        } else {
-                            delMsg.append("Could not delete '").append(name)
-                                    .append("' (may be in use)");
-                        }
-                        return null;
-                    });
-                } catch (Exception e) {
-                    return Response.err("Delete before recreate failed: " + e.getMessage());
-                }
-                if (!deleted.get()) {
-                    return Response.err(delMsg.toString());
-                }
-                deletedOriginal = true;
+            if ((stub && (replacePlaceholder || demangler)) || force) {
+                replace = existing;
             } else {
-                return Response.err("Structure '" + name + "' already exists ("
+                return rejected("already_exists", "Structure '" + name + "' already exists ("
                         + existing.getLength() + " bytes at " + existing.getPathName()
-                        + "). Use resize_struct, replace_placeholder for 1-byte stubs, or force=true.");
+                        + "). Use resize_struct, replace_placeholder for 1-byte stubs, or force=true.",
+                        "name", name, "existing_path", existing.getPathName(),
+                        "existing_size", existing.getLength());
             }
         }
 
-        Response created = createStruct(name, fieldsJson, false, programName);
-
-        // Verify the create actually landed; if not, restore the original we deleted so the
-        // operation is net-zero rather than destructive.
-        boolean structPresent =
-                ServiceUtils.findDataTypeByNameInAllCategories(dtm, name) instanceof Structure;
-        if (!structPresent) {
-            String createErr = (created instanceof Response.Err)
-                    ? ((Response.Err) created).message()
-                    : "create_struct did not produce a structure";
-            if (deletedOriginal && originalBackup != null) {
-                final DataType restore = originalBackup;
-                try {
-                    threadingStrategy.executeWrite(program,
-                            "Restore struct after failed recreate", () -> {
-                        dtm.addDataType(restore, null);
-                        return null;
-                    });
-                    return Response.err("recreate_struct failed to create '" + name
-                            + "'; the original type was restored unchanged. Cause: " + createErr);
-                } catch (Exception e) {
-                    return Response.err("recreate_struct failed to create '" + name
-                            + "' AND could not restore the original ("
-                            + restore.getPathName() + "): " + e.getMessage()
-                            + ". Original create error: " + createErr);
-                }
-            }
-            return created;
-        }
-
-        if (size <= 0) {
-            return created;
-        }
-
-        Response resized = resizeStruct(name, size, true, true, programName);
-
-        if (resized instanceof Response.Err) {
-            return Response.err("Created struct but post-create resize failed: "
-                    + ((Response.Err) resized).message());
-        }
-        return resized;
+        return createStructCore(program, name, fieldsJson, replace, size);
     }
 
     /**
@@ -1704,7 +1679,7 @@ public class DataTypeService {
             @Param(value = "program", defaultValue = "") String programName) {
 
         if (typeName == null || typeName.isEmpty()) {
-            return Response.text("type_name is required");
+            return rejected("type_name_required", "type_name is required");
         }
 
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
@@ -1714,12 +1689,14 @@ public class DataTypeService {
         DataTypeManager dtm = program.getDataTypeManager();
         List<DataType> matches = findAllTypesBySimpleName(dtm, typeName);
         if (matches.isEmpty()) {
-            return Response.text("No data type named '" + typeName + "'");
+            return rejected("type_not_found", "No data type named '" + typeName + "'", "type_name", typeName);
         }
 
         List<DataType> demanglerStubs = new ArrayList<>();
         List<DataType> canonical = new ArrayList<>();
+        List<Map<String, Object>> matchInfo = new ArrayList<>();
         for (DataType dt : matches) {
+            matchInfo.add(JsonHelper.mapOf("path", dt.getPathName(), "size", dt.getLength()));
             if (isDemanglerPlaceholder(dt)) {
                 demanglerStubs.add(dt);
             } else {
@@ -1735,43 +1712,56 @@ public class DataTypeService {
 
         if (demanglerStubs.isEmpty()) {
             if (canonical.size() <= 1) {
-                return Response.text(report + "No /Demangler 1-byte stub to resolve.");
+                return written(report + "No /Demangler 1-byte stub to resolve.",
+                        "status", "success", "removed", 0, "matches", matchInfo,
+                        "canonical_path", canonical.get(0).getPathName());
             }
-            return Response.text(report + "Multiple canonical types — pick one manually or delete orphans with delete_data_type.");
+            return rejected("ambiguous_canonical_types", report
+                    + "Multiple canonical types — pick one manually or delete orphans with delete_data_type.",
+                    "type_name", typeName, "matches", matchInfo);
         }
 
         if (canonical.isEmpty()) {
-            return Response.text(report + "Only demangler stub(s) present — use delete_data_type or create_struct with replace_placeholder=true.");
+            return rejected("only_placeholders_present", report
+                    + "Only demangler stub(s) present — use delete_data_type or create_struct with replace_placeholder=true.",
+                    "type_name", typeName, "matches", matchInfo);
         }
 
         if (!deleteDemanglerStub) {
-            return Response.text(report + "Demangler stub(s) present; set delete_demangler_stub=true to remove.");
-        }
-
-        int removed = 0;
-        for (DataType stub : demanglerStubs) {
-            StringBuilder stubMsg = new StringBuilder();
-            if (deletePlaceholderType(program, stub, typeName, stubMsg)) {
-                removed++;
-                report.append("Deleted ").append(stub.getPathName()).append(". ");
-            } else {
-                report.append("Could not delete ").append(stub.getPathName()).append(": ")
-                        .append(stubMsg).append(" ");
-            }
+            return rejected("stub_deletion_not_requested", report
+                    + "Demangler stub(s) present; set delete_demangler_stub=true to remove.",
+                    "type_name", typeName, "matches", matchInfo);
         }
 
         DataType best = canonical.stream().max(Comparator.comparingInt(DataType::getLength)).orElse(canonical.get(0));
+
+        // Remove every stub in one transaction: all removed or none.
+        List<String> removedPaths = new ArrayList<>();
+        try {
+            threadingStrategy.executeWrite(program, "Delete placeholder types " + typeName, () -> {
+                for (DataType stub : demanglerStubs) {
+                    String path = stub.getPathName();
+                    if (!dtm.remove(stub, null)) {
+                        throw new TxRejection("stub_delete_failed", report + "Could not remove '" + path
+                                + "' (in use or locked); no stub was removed",
+                                "type_name", typeName, "path", path);
+                    }
+                    removedPaths.add(path);
+                }
+                return null;
+            });
+        } catch (Exception e) {
+            return txError(e, "Error removing demangler stubs");
+        }
+
+        for (String path : removedPaths) {
+            report.append("Deleted ").append(path).append(". ");
+        }
         report.append("Prefer canonical type ").append(best.getPathName())
                 .append(" (").append(best.getLength()).append(" B).");
 
-        if (removed > 0) {
-            return Response.ok(JsonHelper.mapOf(
-                    "status", "success",
-                    "removed", removed,
-                    "message", report.toString(),
-                    "canonical_path", best.getPathName()));
-        }
-        return Response.text(report.toString());
+        return written(report.toString(), "status", "success", "removed", removedPaths.size(),
+                "removed_paths", removedPaths, "canonical_path", best.getPathName());
     }
 
     static List<DataType> findAllTypesBySimpleName(DataTypeManager dtm, String typeName) {
@@ -1839,27 +1829,7 @@ public class DataTypeService {
         }
     }
 
-    boolean deletePlaceholderType(Program program, DataType dataType, String logicalName,
-                                         StringBuilder result) {
-        AtomicBoolean success = new AtomicBoolean(false);
-        try {
-            threadingStrategy.executeWrite(program, "Delete placeholder type " + logicalName, () -> {
-                DataTypeManager dtm = program.getDataTypeManager();
-                boolean deleted = dtm.remove(dataType, null);
-                if (deleted) {
-                    result.append("Removed placeholder '").append(dataType.getPathName()).append("'");
-                    success.set(true);
-                } else {
-                    result.append("Could not remove '").append(dataType.getPathName())
-                            .append("' (in use or locked)");
-                }
-                return null;
-            });
-        } catch (Exception e) {
-            result.append("Error: ").append(e.getMessage());
-        }
-        return success.get();
-    }
+
 
     /**
      * Add a new field to an existing structure
@@ -1874,37 +1844,38 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (structName == null || structName.isEmpty()) return Response.text("Structure name is required");
-        if (fieldName == null || fieldName.isEmpty()) return Response.text("Field name is required");
-        if (fieldType == null || fieldType.isEmpty()) return Response.text("Field type is required");
+        if (structName == null || structName.isEmpty()) return rejected("struct_name_required", "Structure name is required");
+        if (fieldName == null || fieldName.isEmpty()) return rejected("field_name_required", "Field name is required");
+        if (fieldType == null || fieldType.isEmpty()) return rejected("field_type_required", "Field type is required");
 
         // Apply configured struct-field naming policy.
-        fieldName = NamingConventions.applyStructFieldNamingPolicy(fieldName, fieldType);
-
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
-        final String finalFieldName = fieldName;
+        final String finalFieldName;
+        try {
+            finalFieldName = NamingConventions.applyStructFieldNamingPolicy(fieldName, fieldType);
+        } catch (RuntimeException e) {
+            return rejected("field_name_policy", e.getMessage(), "field_name", fieldName);
+        }
 
         try {
-            threadingStrategy.executeWrite(program, "Add struct field", () -> {
+            return threadingStrategy.executeWrite(program, "Add struct field", () -> {
                 DataTypeManager dtm = program.getDataTypeManager();
                 DataType dataType = ServiceUtils.findDataTypeByNameInAllCategories(dtm, structName);
 
                 if (dataType == null) {
-                    result.append("Structure not found: ").append(structName);
-                    return null;
+                    return rejected("struct_not_found", "Structure not found: " + structName,
+                            "struct_name", structName);
                 }
 
                 if (!(dataType instanceof Structure)) {
-                    result.append("Data type '").append(structName).append("' is not a structure");
-                    return null;
+                    return rejected("not_a_structure", "Data type '" + structName + "' is not a structure",
+                            "struct_name", structName);
                 }
 
                 Structure struct = (Structure) dataType;
                 DataType newFieldType = ServiceUtils.resolveDataType(dtm, fieldType);
                 if (newFieldType == null) {
-                    result.append("Field data type not found: ").append(fieldType);
-                    return null;
+                    return rejected("unknown_type", "Field data type not found: " + fieldType,
+                            "type_name", fieldType);
                 }
 
                 if (offset >= 0) {
@@ -1924,15 +1895,13 @@ public class DataTypeService {
                     struct.add(newFieldType, finalFieldName, null);
                 }
 
-                result.append("Successfully added field '").append(finalFieldName).append("' to structure '").append(structName).append("'");
-                success.set(true);
-                return null;
+                return written("Successfully added field '" + finalFieldName + "' to structure '" + structName + "'",
+                        "struct_name", structName, "field_name", finalFieldName, "field_type", fieldType,
+                        "offset", offset, "size", struct.getLength());
             });
         } catch (Exception e) {
-            result.append("Error adding struct field: ").append(e.getMessage());
+            return txError(e, "Error adding struct field");
         }
-
-        return Response.text(result.toString());
     }
 
     // Backward compatibility overload
@@ -1951,25 +1920,22 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (structName == null || structName.isEmpty()) return Response.text("Structure name is required");
-        if (fieldName == null || fieldName.isEmpty()) return Response.text("Field name is required");
-
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
+        if (structName == null || structName.isEmpty()) return rejected("struct_name_required", "Structure name is required");
+        if (fieldName == null || fieldName.isEmpty()) return rejected("field_name_required", "Field name is required");
 
         try {
-            threadingStrategy.executeWrite(program, "Remove struct field", () -> {
+            return threadingStrategy.executeWrite(program, "Remove struct field", () -> {
                 DataTypeManager dtm = program.getDataTypeManager();
                 DataType dataType = ServiceUtils.findDataTypeByNameInAllCategories(dtm, structName);
 
                 if (dataType == null) {
-                    result.append("Structure not found: ").append(structName);
-                    return null;
+                    return rejected("struct_not_found", "Structure not found: " + structName,
+                            "struct_name", structName);
                 }
 
                 if (!(dataType instanceof Structure)) {
-                    result.append("Data type '").append(structName).append("' is not a structure");
-                    return null;
+                    return rejected("not_a_structure", "Data type '" + structName + "' is not a structure",
+                            "struct_name", structName);
                 }
 
                 Structure struct = (Structure) dataType;
@@ -1985,20 +1951,17 @@ public class DataTypeService {
                 }
 
                 if (targetOrdinal == -1) {
-                    result.append("Field '").append(fieldName).append("' not found in structure '").append(structName).append("'");
-                    return null;
+                    return rejected("field_not_found", "Field '" + fieldName + "' not found in structure '"
+                            + structName + "'", "struct_name", structName, "field_name", fieldName);
                 }
 
                 struct.delete(targetOrdinal);
-                result.append("Successfully removed field '").append(fieldName).append("' from structure '").append(structName).append("'");
-                success.set(true);
-                return null;
+                return written("Successfully removed field '" + fieldName + "' from structure '" + structName + "'",
+                        "struct_name", structName, "field_name", fieldName);
             });
         } catch (Exception e) {
-            result.append("Error removing struct field: ").append(e.getMessage());
+            return txError(e, "Error removing struct field");
         }
-
-        return Response.text(result.toString());
     }
 
     // Backward compatibility overload
@@ -2017,38 +1980,33 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (typeName == null || typeName.isEmpty()) return Response.text("Type name is required");
-        if (categoryPath == null || categoryPath.isEmpty()) return Response.text("Category path is required");
-
-        AtomicBoolean success = new AtomicBoolean(false);
-        StringBuilder result = new StringBuilder();
+        if (typeName == null || typeName.isEmpty()) return rejected("type_name_required", "Type name is required");
+        if (categoryPath == null || categoryPath.isEmpty()) return rejected("category_path_required", "Category path is required");
 
         try {
-            threadingStrategy.executeWrite(program, "Move data type to category", () -> {
+            return threadingStrategy.executeWrite(program, "Move data type to category", () -> {
                 DataTypeManager dtm = program.getDataTypeManager();
                 DataType dataType = ServiceUtils.findDataTypeByNameInAllCategories(dtm, typeName);
 
                 if (dataType == null) {
-                    result.append("Data type not found: ").append(typeName);
-                    return null;
+                    return rejected("type_not_found", "Data type not found: " + typeName,
+                            "type_name", typeName);
                 }
 
                 CategoryPath catPath = new CategoryPath(categoryPath);
-                Category category = dtm.createCategory(catPath);
+                dtm.createCategory(catPath);
 
-                // Move the data type
+                // Move the data type; any exception rolls back the category creation too.
                 dataType.setCategoryPath(catPath);
 
-                result.append("Successfully moved data type '").append(typeName)
-                      .append("' to category '").append(categoryPath).append("'");
-                success.set(true);
-                return null;
+                return written("Successfully moved data type '" + typeName
+                        + "' to category '" + categoryPath + "'",
+                        "type_name", typeName, "category_path", categoryPath,
+                        "path", dataType.getPathName());
             });
         } catch (Exception e) {
-            result.append("Error moving data type: ").append(e.getMessage());
+            return txError(e, "Error moving data type");
         }
-
-        return Response.text(result.toString());
     }
 
     // Backward compatibility overload
@@ -2075,36 +2033,34 @@ public class DataTypeService {
             @Param(value = "program", description = "Target program name", defaultValue = "") String programName) {
         // Argument guards run before the program lookup so a malformed call
         // reports the actual problem instead of "No program loaded".
-        if (oldName == null || oldName.isEmpty()) return Response.text("Old name is required");
-        if (newName == null || newName.isEmpty()) return Response.text("New name is required");
+        if (oldName == null || oldName.isEmpty()) return rejected("old_name_required", "Old name is required");
+        if (newName == null || newName.isEmpty()) return rejected("new_name_required", "New name is required");
 
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
 
-        StringBuilder result = new StringBuilder();
-
         try {
-            threadingStrategy.executeWrite(program, "Rename data type", () -> {
+            return threadingStrategy.executeWrite(program, "Rename data type", () -> {
                 DataTypeManager dtm = program.getDataTypeManager();
                 DataType dataType = ServiceUtils.findDataTypeByNameInAllCategories(dtm, oldName);
 
                 if (dataType == null) {
-                    result.append("Data type not found: ").append(oldName);
-                    return null;
+                    return rejected("type_not_found", "Data type not found: " + oldName,
+                            "old_name", oldName);
                 }
 
                 // Built-in types (int, char, ...) are owned by the built-in
                 // manager, not the program; setName would either fail or
                 // corrupt the shared archive.
                 if (dataType instanceof BuiltInDataType) {
-                    result.append("Cannot rename built-in data type: ").append(oldName);
-                    return null;
+                    return rejected("builtin_type", "Cannot rename built-in data type: " + oldName,
+                            "old_name", oldName);
                 }
 
                 if (newName.equals(dataType.getName())) {
-                    result.append("Data type '").append(oldName).append("' already has that name");
-                    return null;
+                    return rejected("unchanged", "Data type '" + oldName + "' already has that name",
+                            "old_name", oldName, "new_name", newName);
                 }
 
                 // A same-named sibling in the destination category would make
@@ -2112,28 +2068,24 @@ public class DataTypeService {
                 // auto-uniquify to Foo.conflict.
                 Category category = dtm.getCategory(dataType.getCategoryPath());
                 if (category != null && category.getDataType(newName) != null) {
-                    result.append("A data type named '").append(newName)
-                          .append("' already exists in category '")
-                          .append(dataType.getCategoryPath().getPath()).append("'");
-                    return null;
+                    return rejected("name_conflict", "A data type named '" + newName
+                            + "' already exists in category '" + dataType.getCategoryPath().getPath() + "'",
+                            "old_name", oldName, "new_name", newName);
                 }
 
                 try {
                     dataType.setName(newName);
                 } catch (InvalidNameException | DuplicateNameException e) {
-                    result.append("Error renaming data type: ").append(e.getMessage());
-                    return null;
+                    return rejected("invalid_name", "Error renaming data type: " + e.getMessage(),
+                            "old_name", oldName, "new_name", newName);
                 }
 
-                result.append("Successfully renamed data type '").append(oldName)
-                      .append("' to '").append(newName).append("'");
-                return null;
+                return written("Successfully renamed data type '" + oldName + "' to '" + newName + "'",
+                        "old_name", oldName, "new_name", newName, "path", dataType.getPathName());
             });
         } catch (Exception e) {
-            result.append("Error renaming data type: ").append(e.getMessage());
+            return txError(e, "Error renaming data type");
         }
-
-        return Response.text(result.toString());
     }
 
     // -----------------------------------------------------------------------
@@ -2386,7 +2338,7 @@ public class DataTypeService {
         ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
-        if (categoryPath == null || categoryPath.isEmpty()) return Response.text("Category path is required");
+        if (categoryPath == null || categoryPath.isEmpty()) return rejected("category_path_required", "Category path is required");
 
         try {
             return threadingStrategy.executeWrite(program, "Create category " + categoryPath, () -> {
@@ -2395,12 +2347,14 @@ public class DataTypeService {
                 Category category = dtm.createCategory(catPath);
 
                 return Response.ok(JsonHelper.mapOf(
+                    "success", true,
                     "status", "success",
-                    "message", "Successfully created category: " + category.getCategoryPathName()
+                    "message", "Successfully created category: " + category.getCategoryPathName(),
+                    "category_path", category.getCategoryPathName()
                 ));
             });
         } catch (Exception e) {
-            return Response.err("Error creating category: " + e.getMessage());
+            return txError(e, "Error creating category");
         }
     }
 
@@ -3119,6 +3073,8 @@ public class DataTypeService {
 
     private List<FieldDefinition> parseFieldsJson(String fieldsJson) {
         List<FieldDefinition> fields = new ArrayList<>();
+        List<String> dropped = new ArrayList<>();
+        String parseError = null;
 
         if (fieldsJson == null || fieldsJson.isEmpty()) {
             Msg.error(this, "Fields JSON is null or empty");
@@ -3150,7 +3106,8 @@ public class DataTypeService {
                     fields.add(field);
                     Msg.info(this, "  Parsed field: " + field.name + " (" + field.type + ")");
                 } else {
-                    Msg.warn(this, "  Field missing required fields (name/type): " + fieldJson.substring(0, Math.min(50, fieldJson.length())));
+                    dropped.add(fieldJson.substring(0, Math.min(50, fieldJson.length())));
+                    Msg.warn(this, "  Field missing required fields (name/type): " + dropped.get(dropped.size() - 1));
                 }
             }
 
@@ -3161,8 +3118,18 @@ public class DataTypeService {
             }
 
         } catch (Exception e) {
-            Msg.error(this, "Exception parsing fields JSON: " + e.getMessage());
-            e.printStackTrace();
+            parseError = e.getMessage() != null ? e.getMessage() : e.toString();
+            Msg.error(this, "Exception parsing fields JSON: " + parseError);
+        }
+
+        // Never act on a partially parsed field list: dropping entries would silently
+        // create a different layout from the one requested.
+        if (parseError != null) {
+            throw new IllegalArgumentException("Could not parse fields JSON: " + parseError);
+        }
+        if (!dropped.isEmpty()) {
+            throw new IllegalArgumentException(dropped.size()
+                    + " field object(s) missing required name/type, e.g. " + dropped.get(0));
         }
 
         return fields;
@@ -4098,9 +4065,9 @@ public class DataTypeService {
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
 
-        if (addressStr == null || addressStr.isEmpty()) return Response.err("address is required");
+        if (addressStr == null || addressStr.isEmpty()) return rejected("address_required", "address is required");
         Address addr = ServiceUtils.parseAddress(program, addressStr);
-        if (addr == null) return Response.err(ServiceUtils.getLastParseError());
+        if (addr == null) return rejected("invalid_address", String.valueOf(ServiceUtils.getLastParseError()), "address", addressStr);
 
         try (AutoCloseable scopedMode = NamingPolicy.getInstance().scopedRequestMode(strictModeArg)) {
         // Pre-flight validation. Strict naming enforcement preserves the
@@ -4130,7 +4097,7 @@ public class DataTypeService {
                     NamingConventions.checkGlobalNameQuality(newName, typeForCheck);
             if (!quality.ok) {
                 Map<String, Object> rejection = JsonHelper.mapOf(
-                        "status", "rejected",
+                        "success", false, "status", "rejected",
                         "error", "name_quality",
                         "issue", quality.issue,
                         "rejected_name", newName,
@@ -4149,7 +4116,7 @@ public class DataTypeService {
         String[] plateIssue = NamingConventions.checkGlobalPlateComment(plateComment);
         if (plateIssue != null) {
             return Response.ok(JsonHelper.mapOf(
-                    "status", "rejected",
+                    "success", false, "status", "rejected",
                     "error", plateIssue[0],
                     "first_line", plateIssue[1],
                     "message", "Plate-comment first line must be a >=4-word summary describing what the global represents.",
@@ -4195,7 +4162,7 @@ public class DataTypeService {
                             + "pointers, \"void *\" is acceptable.";
                 }
                 return Response.ok(JsonHelper.mapOf(
-                        "status", "rejected",
+                        "success", false, "status", "rejected",
                         "error", "unknown_type",
                         "type_name", typeName,
                         "message", "Type '" + typeName + "' is not in the program's data type manager.",
@@ -4204,7 +4171,7 @@ public class DataTypeService {
             }
             if (resolvedType.getName().startsWith("undefined")) {
                 return Response.ok(JsonHelper.mapOf(
-                        "status", "rejected",
+                        "success", false, "status", "rejected",
                         "error", "undefined_type_rejected",
                         "type_name", typeName,
                         "message", "set_global rejects undefined* types — globals must have a real type.",
@@ -4219,7 +4186,7 @@ public class DataTypeService {
         // so callers get an actionable error instead of a misleading "success".
         if (arrayLength < 0) {
             return Response.ok(JsonHelper.mapOf(
-                    "status", "rejected",
+                    "success", false, "status", "rejected",
                     "error", "invalid_array_length",
                     "array_length", arrayLength,
                     "message", "array_length must be >= 0.",
@@ -4228,7 +4195,7 @@ public class DataTypeService {
         }
         if (arrayLength > 0 && resolvedType == null) {
             return Response.ok(JsonHelper.mapOf(
-                    "status", "rejected",
+                    "success", false, "status", "rejected",
                     "error", "array_length_requires_type",
                     "array_length", arrayLength,
                     "type_name", typeName == null ? "" : typeName,
@@ -4240,7 +4207,7 @@ public class DataTypeService {
             int elementLen = resolvedType.getLength();
             if (elementLen <= 0) {
                 return Response.ok(JsonHelper.mapOf(
-                        "status", "rejected",
+                        "success", false, "status", "rejected",
                         "error", "invalid_element_size",
                         "type_name", typeName,
                         "element_length", elementLen,
@@ -4254,7 +4221,7 @@ public class DataTypeService {
             final int MAX_TOTAL = 16 * 1024 * 1024;
             if (totalLen > MAX_TOTAL) {
                 return Response.ok(JsonHelper.mapOf(
-                        "status", "rejected",
+                        "success", false, "status", "rejected",
                         "error", "array_too_large",
                         "array_length", arrayLength,
                         "element_length", elementLen,
@@ -4335,6 +4302,7 @@ public class DataTypeService {
 
         if (success.get()) {
             Map<String, Object> result = JsonHelper.mapOf(
+                    "success", true,
                     "status", "success",
                     "address", addr.toString(),
                     "applied", applied
@@ -4344,7 +4312,7 @@ public class DataTypeService {
             }
             return Response.ok(result);
         }
-        return Response.err(errorMsg.get() != null ? errorMsg.get() : "Unknown failure");
+        return failed("write_failed", errorMsg.get() != null ? errorMsg.get() : "Unknown failure", "address", addressStr);
         } catch (Exception e) {
             // try-with-resources close() is declared as throws Exception;
             // re-wrap since the body never raises a checked exception.

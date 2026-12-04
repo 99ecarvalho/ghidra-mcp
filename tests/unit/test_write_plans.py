@@ -371,6 +371,21 @@ def test_partial_operation_outcome_is_never_published(environment):
     assert environment.checkout == 123 and not environment.active
 
 
+def test_valid_json_without_result_marker_is_not_replayed(environment, monkeypatch):
+    def no_ack(target, method, endpoint, **kwargs):
+        text, status = environment(target, method, endpoint, **kwargs)
+        return ('{"message":"success"}', status) if endpoint == "/rename_function_by_address" else (text, status)
+
+    monkeypatch.setattr(transport, "tcp_request", no_ack)
+    plan_id = save()
+    for recover in (False, True):
+        result = apply(plan_id, recover=recover)
+        assert result["code"] == "needs_review", result
+        assert result["journal"]["batches"]["group-0"]["steps"]["step-0"]["state"] == "started"
+    assert environment.writes == 1 and environment.commits == 0
+    assert environment.checkout == 123 and not environment.active
+
+
 def test_old_backend_capability_fails_closed_without_mid_group_reacquire(environment):
     def restart():
         environment.token = "replacement-process-token"

@@ -423,44 +423,11 @@ public class CommentService {
                         }
                     }
 
-                    // Set decompiler comments (PRE_COMMENT)
                     Listing listing = program.getListing();
-                    if (decompilerComments != null) {
-                        for (Map<String, String> commentEntry : decompilerComments) {
-                            String addrStr = commentEntry.get("address");
-                            String cmt = commentEntry.get("comment");
-                            if (addrStr != null && cmt != null) {
-                                Address address = ServiceUtils.parseAddress(program, addrStr);
-                                if (address != null) {
-                                    String existing = listing.getComment(CodeUnit.PRE_COMMENT, address);
-                                    if (existing != null && !existing.isEmpty()) {
-                                        overwrittenCount.incrementAndGet();
-                                    }
-                                    listing.setComment(address, CodeUnit.PRE_COMMENT, cmt.isEmpty() ? null : cmt);
-                                    decompilerCount.incrementAndGet();
-                                }
-                            }
-                        }
-                    }
-
-                    // Set disassembly comments (EOL_COMMENT)
-                    if (disassemblyComments != null) {
-                        for (Map<String, String> commentEntry : disassemblyComments) {
-                            String addrStr = commentEntry.get("address");
-                            String cmt = commentEntry.get("comment");
-                            if (addrStr != null && cmt != null) {
-                                Address address = ServiceUtils.parseAddress(program, addrStr);
-                                if (address != null) {
-                                    String existing = listing.getComment(CodeUnit.EOL_COMMENT, address);
-                                    if (existing != null && !existing.isEmpty()) {
-                                        overwrittenCount.incrementAndGet();
-                                    }
-                                    listing.setComment(address, CodeUnit.EOL_COMMENT, cmt.isEmpty() ? null : cmt);
-                                    disassemblyCount.incrementAndGet();
-                                }
-                            }
-                        }
-                    }
+                    decompilerCount.set(setCommentsAtAddresses(program, listing, decompilerComments,
+                            CodeUnit.PRE_COMMENT, overwrittenCount));
+                    disassemblyCount.set(setCommentsAtAddresses(program, listing, disassemblyComments,
+                            CodeUnit.EOL_COMMENT, overwrittenCount));
 
                     success.set(true);
                 } catch (Exception e) {
@@ -500,6 +467,30 @@ public class CommentService {
             resultMap.put("warnings", plateWarnings);
         }
         return Response.ok(resultMap);
+    }
+
+    private static int setCommentsAtAddresses(Program program, Listing listing,
+            List<Map<String, String>> comments, int type, AtomicInteger overwritten) {
+        if (comments == null) {
+            return 0;
+        }
+        for (Map<String, String> entry : comments) {
+            String addressText = entry.get("address");
+            String comment = entry.get("comment");
+            if (addressText == null || comment == null) {
+                throw new IllegalArgumentException("Each comment requires an address and a comment");
+            }
+            Address address = ServiceUtils.parseAddress(program, addressText);
+            if (address == null) {
+                throw new IllegalArgumentException(ServiceUtils.getLastParseError());
+            }
+            String existing = listing.getComment(type, address);
+            if (existing != null && !existing.isEmpty()) {
+                overwritten.incrementAndGet();
+            }
+            listing.setComment(address, type, comment.isEmpty() ? null : comment);
+        }
+        return comments.size();
     }
 
     public Response batchSetComments(String functionAddress, List<Map<String, String>> decompilerComments,

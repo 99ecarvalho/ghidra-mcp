@@ -27,16 +27,24 @@ public class DatatypeMcpToolsHandlerValidationTest extends TestCase {
         assertTrue(msg.contains("JSON array") || msg.contains("No program loaded"));
     }
 
+    /** Structured refusal: success=false, status=rejected, typed error code, readable message. */
+    private static void assertRejected(Response r, String code, String messagePart) {
+        assertTrue("expected structured Ok but got " + r, r instanceof Response.Ok);
+        java.util.Map<?, ?> map = (java.util.Map<?, ?>) ((Response.Ok) r).data();
+        assertEquals(Boolean.FALSE, map.get("success"));
+        assertEquals("rejected", map.get("status"));
+        assertEquals(code, map.get("error"));
+        assertTrue(String.valueOf(map.get("message")).contains(messagePart));
+    }
+
     public void testRecreateStructRejectsEmptyName() {
         Response r = dataTypes.recreateStruct("", "[{\"name\":\"a\",\"type\":\"uint\"}]", 0, true, false, "");
-        assertTrue(r instanceof Response.Err);
-        assertTrue(((Response.Err) r).message().contains("name is required"));
+        assertRejected(r, "name_required", "name is required");
     }
 
     public void testEmbedStructFieldRejectsMissingEmbeddedStruct() {
         Response r = dataTypes.embedStructField("Parent", "field_a", "", "");
-        assertTrue(r instanceof Response.Text);
-        assertTrue(((Response.Text) r).content().contains("embedded_struct is required"));
+        assertRejected(r, "embedded_struct_required", "embedded_struct is required");
     }
 
     public void testModifyStructFieldTypeRequiresProgram() {
@@ -47,20 +55,22 @@ public class DatatypeMcpToolsHandlerValidationTest extends TestCase {
 
     public void testResizeStructRejectsInvalidNewSize() {
         Response r = dataTypes.resizeStruct("S", 0, true, false, "");
-        assertTrue(r instanceof Response.Err);
-        assertTrue(((Response.Err) r).message().contains("new_size must be positive"));
+        assertRejected(r, "invalid_size", "new_size must be positive");
     }
 
     public void testResizeStructRejectsEmptyName() {
         Response r = dataTypes.resizeStruct("", 64, true, false, "");
-        assertTrue(r instanceof Response.Err);
-        assertTrue(((Response.Err) r).message().contains("name is required"));
+        assertRejected(r, "name_required", "name is required");
     }
 
     public void testRecreateStructRejectsMissingFields() {
         Response r = dataTypes.recreateStruct("S", "", 0, true, false, "");
-        assertTrue(r instanceof Response.Err);
-        assertTrue(((Response.Err) r).message().contains("fields"));
+        assertRejected(r, "invalid_fields", "fields");
+    }
+
+    public void testRecreateStructRejectsNonArrayFields() {
+        Response r = dataTypes.recreateStruct("S", "not-a-json-array", 0, true, false, "");
+        assertRejected(r, "invalid_fields", "JSON array");
     }
 
     public void testSetFunctionThisTypeRejectsUndefinedType() {
@@ -129,15 +139,11 @@ public class DatatypeMcpToolsHandlerValidationTest extends TestCase {
     // suite.
 
     public void testRenameDataTypeRejectsEmptyOldName() {
-        Response r = dataTypes.renameDataType("", "NewName", "");
-        assertTrue(r instanceof Response.Text);
-        assertTrue(((Response.Text) r).content().contains("Old name is required"));
+        assertRejected(dataTypes.renameDataType("", "NewName", ""), "old_name_required", "Old name is required");
     }
 
     public void testRenameDataTypeRejectsEmptyNewName() {
-        Response r = dataTypes.renameDataType("OldName", "", "");
-        assertTrue(r instanceof Response.Text);
-        assertTrue(((Response.Text) r).content().contains("New name is required"));
+        assertRejected(dataTypes.renameDataType("OldName", "", ""), "new_name_required", "New name is required");
     }
 
     public void testRenameDataTypeRequiresProgram() {

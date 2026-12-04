@@ -128,12 +128,8 @@ class TestFunctionPrototype:
             },
         )
         assert response.status_code == 200
-        # Live servers vary on parameter names and validation wording; any
-        # success/failure response is acceptable as long as the endpoint handled it.
-        assert any(
-            word in response.text.lower()
-            for word in ("success", "error", "failed", "required", "invalid")
-        )
+        reply = response.json()
+        assert reply.get("success") is True, reply
 
     @pytest.mark.requires_program
     @pytest.mark.write
@@ -151,6 +147,8 @@ class TestFunctionPrototype:
             },
         )
         assert response.status_code == 200
+        reply = response.json()
+        assert reply.get("success") is True, reply
 
     @pytest.mark.requires_program
     def test_set_function_prototype_invalid_address(self, http_client):
@@ -161,12 +159,8 @@ class TestFunctionPrototype:
         )
         # Accept 200 with error, 400 (bad request), or 500 (server error)
         assert response.status_code in [200, 400, 500]
-        if response.status_code == 200:
-            # Response may say "error", "failed", or "required" — all indicate failure
-            assert any(
-                w in response.text.lower()
-                for w in ("error", "failed", "required", "invalid")
-            )
+        reply = response.json()
+        assert reply.get("error") and not reply.get("success"), reply
 
 
 class TestVariableType:

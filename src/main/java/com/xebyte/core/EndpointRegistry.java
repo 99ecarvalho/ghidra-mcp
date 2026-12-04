@@ -496,25 +496,8 @@ public class EndpointRegistry {
 
         post("/set_function_prototype", "Set function prototype with calling convention",
             params(bStr("function_address"), bStr("prototype"), bStrOpt("calling_convention"), pProg()),
-            (q, b) -> {
-            String functionAddress = bodyStr(b, "function_address");
-            String prototype = bodyStr(b, "prototype");
-            String callingConvention = bodyStr(b, "calling_convention");
-            FunctionService.PrototypeResult result = functionService.setFunctionPrototype(
-                functionAddress, prototype, callingConvention, str(q, "program"));
-            if (result.isSuccess()) {
-                String msg = "Successfully set prototype for function at " + functionAddress;
-                if (callingConvention != null && !callingConvention.isEmpty()) {
-                    msg += " with " + callingConvention + " calling convention";
-                }
-                if (!result.getErrorMessage().isEmpty()) {
-                    msg += "\n\nWarnings/Debug Info:\n" + result.getErrorMessage();
-                }
-                return Response.text(msg);
-            } else {
-                return Response.text("Failed to set function prototype: " + result.getErrorMessage());
-            }
-        });
+            (q, b) -> functionService.setFunctionPrototypeEndpoint(bodyStr(b, "function_address"),
+                bodyStr(b, "prototype"), bodyStr(b, "calling_convention"), str(q, "program")));
 
         post("/set_local_variable_type", "Set the data type of a local variable",
             params(bStr("function_address"), bStr("variable_name"), bStr("new_type"), pProg()),

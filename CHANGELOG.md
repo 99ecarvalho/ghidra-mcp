@@ -42,6 +42,10 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- Durable-plan write endpoints, including function prototypes and datatype
+  writes, return JSON objects with explicit success or failure and diagnostic
+  messages. An unconfirmed or partial write still requires review before
+  publication and is never retried automatically.
 - Headless `/health` now probes the active shared repository and returns HTTP
   503 with `repository_status: unavailable` if it cannot be reached, even
   when loaded programs remain readable locally. Local-only projects remain
