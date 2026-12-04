@@ -72,6 +72,9 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     private int registeredEndpointCount;
     private WriteBatchManager writeBatchManager;
     private WriteBatchService writeBatchService;
+    private WriteCheckpointService writeCheckpointService;
+    private final ThreadLocal<WriteBatchManager.Ticket> admittedWrite = new ThreadLocal<>();
+    private final ThreadLocal<String> admittedPath = new ThreadLocal<>();
 
     // Ghidra server connection manager
     private GhidraServerManager serverManager;
@@ -109,6 +112,11 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         writeBatchManager = new WriteBatchManager(programProvider::inspectPendingWriteWork,
             programProvider::inspectBusyWriteWork);
         writeBatchService = new WriteBatchService(writeBatchManager);
+        writeCheckpointService = new WriteCheckpointService(programProvider);
+        writeCheckpointService.setNativeWorkCompletionSupplier(() -> {
+            WriteBatchManager.Ticket ticket = admittedWrite.get();
+            return ticket == null ? null : ticket.captureNativeWorkCompletion();
+        });
 
         // Load initial programs if specified
         loadInitialPrograms(args);
@@ -405,7 +413,8 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
             endpointHandler.getXrefCallGraphService(), endpointHandler.getDataTypeService(),
             endpointHandler.getAnalysisService(), endpointHandler.getDocumentationHashService(),
             endpointHandler.getMalwareSecurityService(), endpointHandler.getProgramScriptService(),
-            endpointHandler.getEmulationService(), managementService, writeBatchService);
+            endpointHandler.getEmulationService(), managementService, writeBatchService,
+            writeCheckpointService);
 
         for (EndpointDef ep : scanner.getEndpoints()) {
             safeContext(ep.path(), exchange -> {
@@ -759,12 +768,36 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                     return;
                 }
             }
-            try {
-                handler.handle(exchange);
-            } finally {
-                if (ticket != null) ticket.close();
-            }
+            handleAdmittedRequest(path, exchange, handler, ticket);
         });
+    }
+
+    private void handleAdmittedRequest(String path, HttpExchange exchange,
+            com.sun.net.httpserver.HttpHandler handler, WriteBatchManager.Ticket ticket) throws IOException {
+        if (ticket != null) {
+            admittedWrite.set(ticket);
+            admittedPath.set(path);
+        }
+        try {
+            if (ticket != null && WriteBatchPolicy.requiresLifecycleCheckpoint(path)) {
+                Map<String, Object> checkpoint = checkpointWork("before_lifecycle:" + path);
+                if (Boolean.TRUE.equals(checkpoint.get("deferred"))) ticket.markNativeWork();
+                if (!Boolean.TRUE.equals(checkpoint.get("success"))
+                        || Boolean.TRUE.equals(checkpoint.get("deferred"))) {
+                    writeResponse(exchange, JsonHelper.toJson(JsonHelper.mapOf(
+                        "success", false, "code", "checkpoint_before_lifecycle_failed",
+                        "mutation_applied", false,
+                        "error", "Existing work is not durable; the lifecycle change was not executed.",
+                        "checkpoint", checkpoint)));
+                    return;
+                }
+            }
+            handler.handle(exchange);
+        } finally {
+            admittedWrite.remove();
+            admittedPath.remove();
+            if (ticket != null) ticket.close();
+        }
     }
 
     /**
@@ -778,6 +811,49 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     }
 
     private void sendResponse(HttpExchange exchange, String response) throws IOException {
+        WriteBatchManager.Ticket ticket = admittedWrite.get();
+        if (ticket != null) {
+            Map<String, Object> operationResult = JsonHelper.parseJson(response);
+            boolean succeeded = !Boolean.FALSE.equals(operationResult.get("success"))
+                && !operationResult.containsKey("error");
+            boolean explicitCheckpoint = "/checkpoint_write_batch".equals(admittedPath.get());
+            if (Boolean.TRUE.equals(operationResult.get("deferred"))) ticket.markNativeWork();
+            // Checkpoint before sending success: a failed save must never be
+            // mistaken for a mutation that is safe to replay.
+            if (!explicitCheckpoint) {
+                Map<String, Object> checkpoint = checkpointWork(admittedPath.get());
+                if (Boolean.TRUE.equals(checkpoint.get("deferred"))) ticket.markNativeWork();
+                if (!Boolean.TRUE.equals(checkpoint.get("success"))
+                        || Boolean.TRUE.equals(checkpoint.get("deferred"))) {
+                    response = JsonHelper.toJson(JsonHelper.mapOf(
+                        "success", false, "code", "mutation_applied_checkpoint_failed",
+                        "mutation_applied", succeeded, "mutation_may_have_applied", true,
+                        "do_not_replay", true,
+                        "error", "Protected work ran, but its checkpoint is not durable. "
+                            + "Inspect the original response and checkpoint before continuing; do not replay.",
+                        "operation_response", response, "checkpoint", checkpoint));
+                }
+            }
+            // A failed request alone is not activity. Successful native work
+            // remains activity even when persistence or the connection fails.
+            boolean savedWork = operationResult.get("programs") instanceof List<?> programs
+                && !programs.isEmpty();
+            if (succeeded && (!explicitCheckpoint || savedWork)) ticket.complete();
+        }
+        writeResponse(exchange, response);
+    }
+
+    private Map<String, Object> checkpointWork(String operation) {
+        try {
+            return writeCheckpointService.checkpoint(operation);
+        } catch (Exception e) {
+            Msg.error(GhidraMCPHeadlessServer.class, "Write checkpoint failed", e);
+            return Map.of("success", false, "code", "checkpoint_failed",
+                "error", "Persistence failed. See the Ghidra application log.");
+        }
+    }
+
+    private void writeResponse(HttpExchange exchange, String response) throws IOException {
         byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
         // No Access-Control-Allow-Origin: the bridge is a same-host CLI

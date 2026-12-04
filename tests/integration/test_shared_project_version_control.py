@@ -60,6 +60,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         runtime.mkdir(exist_ok=True, mode=0o700)
         env = dict(os.environ)
         env.update(XDG_CONFIG_HOME=str(config), XDG_CACHE_HOME=str(cache), XDG_RUNTIME_DIR=str(runtime))
+        env["GHIDRA_MCP_CHECKPOINT_DIR"] = str(cls.root / ("checkpoints-" + role))
         # Do not inherit production MCP authentication, script or project-root settings.
         for name in ("GHIDRA_MCP_AUTH_TOKEN", "GHIDRA_MCP_PROJECT_FOLDER", "GHIDRA_MCP_FILE_ROOT",
                      "GHIDRA_MCP_ALLOW_SCRIPTS", "GHIDRA_MCP_SOCKET_DIR"):
@@ -98,7 +99,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
             cls.acquire_batch(role)
 
     @classmethod
-    def acquire_batch(cls, role, owner=None, ttl=120, recover=False):
+    def acquire_batch(cls, role, owner=None, ttl=300, recover=False):
         result = cls.call(role, "/begin_write_batch", {
             "owner": owner or "fixture_actor_" + role, "ttl_seconds": ttl, "recover": recover
         }, write_token="")
@@ -202,9 +203,51 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("GetBridgeValue", self.name("a", "Gamma"))
 
+    def plan_probe(self, mode, **arguments):
+        env = dict(os.environ)
+        env.pop("GHIDRA_MCP_AUTH_TOKEN", None)
+        env.pop("PYTHONOPTIMIZE", None)
+        env["PYTHONPATH"] = os.environ.get("GHIDRA_SHARED_TEST_BRIDGE_DEPS", "")
+        env["GHIDRA_MCP_WRITE_PLAN_DB"] = str(self.root / "bridge-state" / "write-plans.sqlite3")
+        probe = Path(__file__).with_name("write_plan_probe.py")
+        result = subprocess.run([sys.executable, str(probe)], env=env, text=True,
+                                input=json.dumps({"url": "http://127.0.0.1:18201", "mode": mode, **arguments}),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def verify_durable_write_plans(self):
+        self.load("a", "/Delta")  # Prepare a read snapshot without taking a native checkout.
+        self.ok(self.call("a", "/end_write_batch", {"write_token": self.tokens["a"]}))
+        self.tokens["a"] = ""
+        created = self.plan_probe("create")
+        # Each probe is a new bridge process: proposals must survive the research task exiting.
+        loaded = self.plan_probe("get", plan_id=created["plan_id"])
+        self.assertEqual(loaded["plan"]["notes"], created["notes"])
+        applied = self.plan_probe("apply", plan_id=created["plan_id"])
+        self.assertTrue(applied["success"], applied)
+        self.assertEqual(applied["code"], "completed", applied)
+        reread = self.plan_probe("get", plan_id=created["plan_id"])
+        self.assertEqual(reread["journal"]["state"], "completed", reread)
+        status = self.ok(self.call("a", "/get_program_version_control_status", path="/Delta"))
+        self.assertEqual(status["server_version"], created["base_version"] + 1, status)
+        self.assertFalse(status["checked_out"], status)
+        self.assertEqual(self.call("a", "/get_write_batch_status")["state"], "idle")
+        self.load("b", "/Delta")
+        self.assertIn("GetPlannedValue", self.name("b", "Delta"))
+
+        stale = self.plan_probe("apply", plan_id=created["stale_plan_id"])
+        self.assertFalse(stale["success"], stale)
+        self.assertEqual(stale["code"], "needs_review", stale)
+        unchanged = self.ok(self.call("a", "/get_program_version_control_status", path="/Delta"))
+        self.assertEqual(unchanged["server_version"], status["server_version"], unchanged)
+        self.assertFalse(unchanged["checked_out"], unchanged)
+        self.assertIn("GetPlannedValue", self.name("b", "Delta"))
+        self.acquire_batch("a")
+
     def verify_write_batch_fencing(self):
         original = self.tokens["a"]
-        self.denied(self.call("a", "/begin_write_batch", {"owner": "other_actor"}))
+        self.denied(self.call("a", "/begin_write_batch", {"owner": "short_actor"}))
         self.denied(self.call("a", "/load_program_from_project", {"path": "/Gamma"}, write_token=""))
         self.denied(self.call("a", "/load_program_from_project", {"path": "/Gamma"}, write_token="wrong-token"))
         self.load("a", "/Gamma")
@@ -214,18 +257,19 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.ok(self.checkout("a", "/Gamma"))  # A failed operation must release its admission ticket.
         self.verify_real_bridge()
         self.ok(self.call("a", "/end_write_batch", {"write_token": original}))
-        self.denied(self.call("a", "/begin_write_batch", {"owner": "new_actor"}))
+        self.denied(self.call("a", "/begin_write_batch", {"owner": "short_actor"}))
         short = self.acquire_batch("a", owner="short_actor", ttl=2, recover=True)["write_token"]
-        self.ok(self.call("a", "/renew_write_batch", {"write_token": short, "ttl_seconds": 4}))
-        time.sleep(2.1)
-        self.call("a", "/save_program", program="Gamma")  # Still admitted after the original TTL.
         renamed = self.call("a", "/rename_function_by_address", {
             "function_address": "1000", "new_name": "GetAbandonedValue"
         }, program="Gamma")
         self.assertNotIn("error", renamed)
         self.assertIn("GetAbandonedValue", self.name("a", "Gamma"))
+        self.ok(self.call("a", "/renew_write_batch", {"write_token": short, "ttl_seconds": 4}))
+        time.sleep(2.1)
         status = self.ok(self.call("a", "/get_write_batch_status", write_token=""))
+        self.assertEqual(status["state"], "active")  # Renewal follows completed work, not wall-clock age.
         self.assertNotIn(short, json.dumps(status))
+        self.call("a", "/renew_write_batch", {"write_token": short, "ttl_seconds": 4})
         self.denied(self.call("a", "/save_program", write_token="", program="Gamma"))
         self.denied(self.call("a", "/save_all_programs", write_token="wrong-token"))
         self.denied(self.call("a", "/switch_program", write_token="", name="Gamma"))
@@ -254,6 +298,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.denied(self.call("a", "/end_write_batch", {"write_token": idle}, write_token=idle))
 
     def test_two_clients_publish_refresh_undo_and_recover(self):
+        self.verify_durable_write_plans()
         self.verify_write_batch_fencing()
         self.load("a")
         self.load("b")
@@ -278,7 +323,6 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.load("a")  # Checkout and repeated load must not leak/duplicate consumers.
         self.rename("a", "GetPublishedValue")
         self.denied(self.call("a", "/update_program", {"path": "/Alpha"}))
-        self.denied(self.call("a", "/server/version_control/undo_checkout", {"path": "/Alpha"}))
         published = self.ok(self.call("a", "/checkin_program", {"path": "/Alpha", "comment": "Publish synthetic edit"}))
         self.assertTrue(published["version_bumped"], published)
         self.assertFalse(published["checked_out"], published)
@@ -293,7 +337,6 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.ok(self.checkout("a"))
         self.load("a")
         self.rename("a", "GetPrivateValue")
-        self.call("a", "/save_program", program="Alpha")
         self.denied(self.call("a", "/update_program", {"path": "/Alpha"}))
         undone = self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Alpha"}))
         self.assertTrue(undone["keep_copy"], undone)
@@ -321,11 +364,10 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.denied(self.checkout("b"))
         self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Alpha", "keep": False}))
 
-        # A saved crash must not silently steal the checkout or discard unpublished work.
+        # Automatic checkpoint before acknowledgement must preserve this edit across a crash.
         self.ok(self.checkout("a"))
         self.load("a")
         self.rename("a", "GetRecoveredValue")
-        self.call("a", "/save_program", program="Alpha")
         self.processes["a"].kill()
         self.processes["a"].wait()
         self.denied(self.checkout("b"))

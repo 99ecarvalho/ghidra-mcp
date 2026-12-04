@@ -20,6 +20,7 @@ import com.xebyte.headless.HeadlessManagementService;
 import com.xebyte.headless.HeadlessProgramProvider;
 import com.xebyte.headless.WriteBatchManager;
 import com.xebyte.headless.WriteBatchService;
+import com.xebyte.headless.WriteCheckpointService;
 
 /**
  * Builds the full set of service instances that {@link com.xebyte.core.ServerManager}
@@ -75,6 +76,7 @@ public final class ServiceFactory {
             headlessManagementService,
             debuggerService,
             new WriteBatchService(new WriteBatchManager(java.util.List::of, java.util.List::of)),
+            new WriteCheckpointService(new HeadlessProgramProvider()),
         };
     }
 

@@ -20,13 +20,13 @@
 >
 > If Ghidra MCP saves you time, consider [sponsoring the project](https://github.com/sponsors/bethington). One-time and recurring support both help fund compatibility updates, production hardening, docs, and new tooling.
 
-A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **278 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
+A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **279 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
 
 ## Why Ghidra MCP?
 
 Most Ghidra MCP implementations give you a handful of read-only tools and call it a day. This project is different — it was built by a reverse engineer who uses it daily on real binaries, not as a demo.
 
-- **278 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
+- **279 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
 - **Battle-tested AI workflows** — Proven documentation workflows (V5) refined across hundreds of functions. Includes step-by-step prompts, Hungarian notation reference, batch processing guides, and orphaned code discovery.
 - **Production-grade reliability** — Atomic transactions, batch operations (93% API call reduction), configurable timeouts, and graceful error handling. No silent failures.
 - **Cross-binary documentation transfer** — SHA-256 function hash matching propagates documentation across binary versions automatically. Document once, apply everywhere.
@@ -56,7 +56,7 @@ v5.0 moves conventions from "things to remember" into the tool layer, where they
 
 ### Core MCP Integration
 - **Full MCP Compatibility** — Complete implementation of Model Context Protocol
-- **278 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
+- **279 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
 - **Production-Ready Reliability** — Atomic transactions, batch operations, configurable timeouts
 - **Real-time Analysis** — Live integration with Ghidra's analysis engine
 
@@ -608,7 +608,7 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 ## 📊 Production Performance
 
-- **MCP Tools**: 278 tools fully implemented
+- **MCP Tools**: 279 tools fully implemented
 - **Speed**: Sub-second response for most operations
 - **Efficiency**: 93% reduction in API calls via batch operations
 - **Reliability**: Atomic transactions with all-or-nothing semantics
@@ -619,7 +619,7 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 <!-- BEGIN GENERATED API REFERENCE (tools/gen_readme_api_reference.py) -->
 
-278 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
+279 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
 
 ### Program & Session Management
 
@@ -667,6 +667,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `archive_project` - Archive the currently open project to a Ghidra-native .gar file
 - `begin_write_batch` - Acquire this MCP process's write lease
 - `checkin_program` - Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state
+- `checkpoint_write_batch` - Durably save changed, safely-owned programs without checking in
 - `close_project` - Close the currently open project
 - `create_project` - Create a new Ghidra project
 - `end_write_batch` - Release only the local write lease and report pending work
@@ -967,12 +968,16 @@ On Windows hosts where the bridge's WinDbg debugger proxy is active (`GHIDRA_DEB
 
 Defined in the Python bridge itself (instance discovery, tool-group management); always available even before a Ghidra connection. The bridge also proxies 22 `debugger_*` WinDbg tools when `GHIDRA_DEBUGGER_URL` points at the standalone debugger server.
 
+- `apply_write_plan` - apply_write_plan
 - `check_tools` - Report which tools are currently registered and callable
 - `connect_instance` - Connect the bridge to a specific Ghidra instance
+- `get_write_plan` - get_write_plan
 - `import_file` - Import a binary from disk into the current project and open it
 - `list_instances` - Discover running Ghidra MCP instances (UDS + TCP port scan)
 - `list_tool_groups` - List tool groups and their load state
 - `load_tool_group` - Register a tool group's dynamic tools with the MCP client
+- `resolve_write_plan_step` - resolve_write_plan_step
+- `save_write_plan` - save_write_plan
 - `search_tools` - Search the full tool catalog by keyword
 - `unload_tool_group` - Unregister a tool group's dynamic tools
 
@@ -1204,7 +1209,7 @@ when configured; a lease does not replace authentication.
 ```bash
 # Acquire one local MCP instance's write context; keep the returned token private.
 BATCH_JSON=$(curl -fsS -H 'Content-Type: application/json' \
-  -d '{"owner":"analysis-task","ttl_seconds":120}' \
+  -d '{"owner":"apply-task","ttl_seconds":300}' \
   http://localhost:8089/begin_write_batch)
 WRITE_TOKEN=$(printf '%s' "$BATCH_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["write_token"])')
 
@@ -1227,11 +1232,18 @@ keep its own token, even when several agents use one bridge process. Read calls
 can omit it. Tokens are not forwarded to a backend that lacks lease support,
 and uncertain writes are not automatically replayed.
 
-Leases default to 120 seconds (allowed range 1–300). Call `renew_write_batch`
-explicitly with `write_token` and `ttl_seconds` while doing useful work.
-Renewal cannot extend a batch past 30 minutes from acquisition; start another
-batch at a safe boundary. There is no background heartbeat keeping abandoned
-locks alive. Status never reveals the secret token.
+Leases default to **five minutes of inactivity** (allowed range 1–300 seconds).
+Completed protected work refreshes the inactivity deadline; a long admitted
+operation cannot expire underneath another writer. `renew_write_batch` adjusts
+the allowance relative to actual progress, not the time of a keepalive request.
+An open MCP process or repeated idle renewals cannot hold ownership indefinitely.
+Read-only research does not refresh or require a write lease.
+
+There is no absolute 30-minute cutoff. After 30 minutes with a live contender,
+status requests a cooperative handoff: finish the current coherent group,
+checkpoint/check in, and release. Waiting claims expire too; a live waiting actor
+gets priority over the previous holder immediately reacquiring. Status exposes
+diagnostic owner labels and `yield_requested`, never capability tokens.
 
 After expiry, old tokens cannot write, renew, or release a successor's batch.
 An idle batch with no pending work can be acquired by another agent immediately.
@@ -1253,6 +1265,50 @@ Ghidra Server checkouts still coordinate different people's MCPs. An abandoned
 checkout on another machine requires that owner's recovery or an administrator's
 reviewed recovery procedure, not an automatic timeout that could lose their work.
 
+### Durable Agent Write Plans
+
+For long LLM sessions, separate research from application:
+
+1. Open the intended snapshot briefly, release the local lease, and research
+   without a native checkout. Save evidence and proposed edits with
+   `save_write_plan`; `get_write_plan` survives bridge restarts without taking a
+   Ghidra write lease.
+2. Include the snapshot's `program_path`, `file_id`, and `base_version`, and
+   divide operations into small coherent `batches`. Do not substitute the latest
+   server version for the version actually analyzed.
+3. `apply_write_plan` pins the backend, revalidates identity/version before and
+   after exclusive checkout, and applies only supported same-program annotation,
+   naming, and type operations. Each completed operation is checkpointed; a
+   complete group is checked in and both native and local ownership are released.
+4. A changed target pauses the plan for review, rather than silently rebasing
+   proposals. Cancellation stops at a safe group boundary. There is no independent
+   process-alive renewal loop.
+5. An uncertain write is never replayed automatically. Inspect the saved results
+   and checkpoint, then use `resolve_write_plan_step` to record an explicitly
+   reviewed disposition before resuming. Partial/uncertain groups are not
+   automatically published or discarded.
+
+The bridge journal uses private SQLite storage at
+`$XDG_STATE_HOME/ghidra-mcp/write-plans.sqlite3` (default
+`~/.local/state/ghidra-mcp/write-plans.sqlite3`), overridable with
+`GHIDRA_MCP_WRITE_PLAN_DB`. Lease/authentication capabilities are not journaled.
+
+Synchronous protected mutations are saved before successful acknowledgement.
+`checkpoint_write_batch` returns durable per-program checkpoint identifiers.
+Busy/background work is reported as not yet durable until its checkpoint
+completes; persistence errors must not be mistaken for a failed mutation that is
+safe to repeat.
+Closing a program or replacing/closing its project checkpoints existing work
+first; an incomplete checkpoint refuses that lifecycle change before it can
+release the last in-memory copy.
+
+Checkpoint metadata lives outside the project in
+`$XDG_STATE_HOME/ghidra-mcp/checkpoints`, overridable with
+`GHIDRA_MCP_CHECKPOINT_DIR`. Unsavable dirty snapshots are preserved there as
+private GZF recovery files, not silently discarded. Clean data is not copied.
+This recovery fallback does **not** change the native project format used for Git
+checkpoints. Keep private journals and recovery artifacts out of Git.
+
 ### Key Headless Endpoints
 
 | Endpoint | Method | Description |
@@ -1269,9 +1325,10 @@ reviewed recovery procedure, not an automatic timeout that could lose their work
 | `/list_analyzers` | GET | List available analyzers |
 | `/server/status` | GET | Check Ghidra Server connection |
 | `/begin_write_batch` | POST | Acquire an expiring local write lease; acknowledge recovery when required |
-| `/renew_write_batch` | POST | Explicitly renew within the hard lifetime limit |
+| `/renew_write_batch` | POST | Adjust inactivity allowance from real progress; idle renewals do not extend ownership |
 | `/end_write_batch` | POST | Release the lease without altering native checkouts |
 | `/get_write_batch_status` | GET | Inspect ownership, expiry and active operations without exposing tokens |
+| `/checkpoint_write_batch` | POST | Save local work and inspect durable per-program recovery identifiers without publishing |
 
 ### Configuration
 

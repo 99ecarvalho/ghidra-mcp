@@ -10,9 +10,63 @@ from . import registry
 from . import state
 from . import transport
 from . import write_context
+from . import write_plans
 from .config import DEFAULT_TCP_URL, STATIC_TOOL_NAMES, logger
 from .server import Context, mcp
 from .validation import validate_server_url
+
+
+def _plan_result(call, *args) -> str:
+    try:
+        return json.dumps(call(*args))
+    except Exception as exc:
+        return json.dumps({"success": False, "error": write_context.safe_error(exc)})
+
+
+@mcp.tool()
+def save_write_plan(plan: dict) -> str:
+    """Durably save research, evidence and coherent annotation groups without a lease.
+
+    Supply owner, exact program_path, authoritative file_id, analyzed base_version,
+    notes/evidence and batches [{id,operations:[{id,endpoint,arguments}]}].
+    Updates require plan_id and expected_revision. No backend calls are made.
+    """
+    return _plan_result(write_plans.save_write_plan, plan)
+
+
+@mcp.tool()
+def get_write_plan(plan_id: str) -> str:
+    """Read a durable proposal and its execution journal without a lease/backend."""
+    return _plan_result(write_plans.get_write_plan, plan_id)
+
+
+@mcp.tool()
+async def apply_write_plan(plan_id: str, recover: bool = False) -> str:
+    """Apply finite coherent groups, checkpoint each write, check in and release.
+
+    Cancellation/yield stops at group boundaries. Uncertain writes never replay.
+    recover=true explicitly continues reviewed, identified retained native work.
+    """
+    try:
+        return json.dumps(await write_plans.apply_write_plan(plan_id, recover))
+    except Exception as exc:
+        return json.dumps({"success": False, "error": write_context.safe_error(exc)})
+
+
+@mcp.tool()
+def resolve_write_plan_step(
+    plan_id: str, batch_id: str, step_id: str, disposition: str,
+    evidence: dict, expected_revision: int,
+) -> str:
+    """Resolve uncertain native state only with explicit reviewed evidence.
+
+    Steps: applied/not_applied. $checkout: acquired/not_acquired.
+    $commit: committed/not_committed. $lease: released after an uncertain release.
+    Evidence requires review and checkpoint_id; acquired needs checkout_id,
+    committed needs version. No backend mutation.
+    """
+    return _plan_result(write_plans.resolve_write_plan_step, plan_id, batch_id,
+                        step_id, disposition, evidence, expected_revision)
 
 
 @mcp.tool()

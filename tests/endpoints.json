@@ -1,7 +1,7 @@
 {
   "version": "6.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 278,
+  "total_endpoints": 279,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -457,6 +457,13 @@
         "keep_checked_out"
       ],
       "description": "Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state"
+    },
+    {
+      "path": "/checkpoint_write_batch",
+      "method": "POST",
+      "category": "headless",
+      "params": [],
+      "description": "Durably save changed, safely-owned programs without checking in. Dirty read-only or transient programs are preserved as private GZF snapshots. Busy native work is deferred, not reported as durable; inspect success, deferred and per-program checkpoint IDs."
     },
     {
       "path": "/clear_flow_and_repair",

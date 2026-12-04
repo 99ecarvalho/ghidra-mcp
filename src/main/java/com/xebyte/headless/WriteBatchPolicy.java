@@ -9,6 +9,12 @@ public final class WriteBatchPolicy {
     private static final Set<String> CONTROLS = Set.of(
         "/begin_write_batch", "/renew_write_batch", "/end_write_batch", "/get_write_batch_status");
 
+    // These routes may release the last consumer of a dirty domain object.
+    private static final Set<String> CHECKPOINT_BEFORE_LIFECYCLE = Set.of(
+        "/close_program", "/close_project", "/open_project", "/create_project",
+        "/open_program", "/load_program", "/load_program_from_project",
+        "/import_file", "/import_program");
+
     // Explicit inventory: adding a new GET does not silently make it read-only.
     // In particular save_program, save_all_programs, switch_program and open_program
     // are legacy GET mutations and deliberately absent.
@@ -61,5 +67,9 @@ public final class WriteBatchPolicy {
 
     public static boolean requiresLease(String registeredPath) {
         return !CONTROLS.contains(registeredPath) && !READ_ONLY.contains(registeredPath);
+    }
+
+    public static boolean requiresLifecycleCheckpoint(String registeredPath) {
+        return CHECKPOINT_BEFORE_LIFECYCLE.contains(registeredPath);
     }
 }

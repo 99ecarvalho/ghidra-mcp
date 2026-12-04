@@ -24,7 +24,8 @@ public class WriteBatchPolicyTest extends TestCase {
                 "/server/version_control/checkout", "/server/version_control/checkin",
                 "/server/version_control/undo_checkout", "/server/version_control/add",
                 "/move_file", "/move_folder", "/configure_analyzer", "/batch_set_variable_types",
-                "/disassemble_bytes", "/run_analysis", "/reanalyze", "/archive_ingest_program" }) {
+                "/disassemble_bytes", "/run_analysis", "/reanalyze", "/archive_ingest_program",
+                "/checkpoint_write_batch" }) {
             assertTrue(path, WriteBatchPolicy.requiresLease(path));
         }
     }

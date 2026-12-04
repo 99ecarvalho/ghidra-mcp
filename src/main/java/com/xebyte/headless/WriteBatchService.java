@@ -24,21 +24,22 @@ public final class WriteBatchService {
     public Response beginWriteBatch(
             @Param(value = "owner", source = ParamSource.BODY,
                 description = "Non-empty diagnostic owner label") String owner,
-            @Param(value = "ttl_seconds", source = ParamSource.BODY, defaultValue = "120",
-                description = "Lease TTL in seconds, from 1 through 300") int ttlSeconds,
+            @Param(value = "ttl_seconds", source = ParamSource.BODY, defaultValue = "300",
+                description = "Inactivity TTL in seconds, from 1 through 300") int ttlSeconds,
             @Param(value = "recover", source = ParamSource.BODY, defaultValue = "false",
                 description = "Explicitly adopt existing checkouts, dirty programs or recovery data") boolean recover) {
         return Response.ok(manager.begin(owner, ttlSeconds, recover));
     }
 
     @McpTool(path = "/renew_write_batch", method = "POST", category = "headless",
-        description = "Explicitly renew a live write token for 1..300 seconds, bounded by 1800 seconds "
-            + "from acquisition. Expired tokens cannot be renewed.")
+        description = "Set a live write token's inactivity TTL to 1..300 seconds from its last completed "
+            + "protected work. Renewal alone is not progress and cannot keep an idle lease alive. "
+            + "Long native work is not interrupted; yield_requested asks for a coherent-group handoff.")
     public Response renewWriteBatch(
             @Param(value = "write_token", source = ParamSource.BODY,
                 description = "Secret capability returned by begin_write_batch") String writeToken,
-            @Param(value = "ttl_seconds", source = ParamSource.BODY, defaultValue = "120",
-                description = "Requested TTL in seconds, from 1 through 300") int ttlSeconds) {
+            @Param(value = "ttl_seconds", source = ParamSource.BODY, defaultValue = "300",
+                description = "Inactivity TTL from last real progress, from 1 through 300") int ttlSeconds) {
         return Response.ok(manager.renew(writeToken, ttlSeconds));
     }
 
@@ -52,8 +53,9 @@ public final class WriteBatchService {
     }
 
     @McpTool(path = "/get_write_batch_status", method = "GET", category = "headless",
-        description = "Inspect the write lease, active operation and pending local work without exposing "
-            + "the secret token. A hung active operation requires operator restart and explicit recovery.")
+        description = "Inspect inactivity lease, active native work, live waiting owners and cooperative "
+            + "yield_requested after 1800 seconds held. Tokens are secret; owner labels are diagnostic. "
+            + "Never terminates a native checkout or transaction on a timer.")
     public Response getWriteBatchStatus() {
         return Response.ok(manager.status());
     }

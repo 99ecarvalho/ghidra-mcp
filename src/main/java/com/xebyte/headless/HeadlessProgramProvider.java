@@ -51,6 +51,11 @@ import ghidra.util.task.TaskMonitor;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
+import java.util.Collection;
+import java.util.IdentityHashMap;
+import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -70,6 +75,14 @@ public class HeadlessProgramProvider implements ProgramProvider {
     private final TaskMonitor monitor;
     private Project project;
     private GhidraProject ghidraProject;  // For headless project management
+    // Modification numbers are meaningful only for the same live DomainObject instance.
+    private final Map<Program, WriteCheckpointStore.Entry> checkpointedPrograms = new WeakHashMap<>();
+    private final Map<Program, WriteCheckpointStore.Entry> unrecordedCheckpoints = new WeakHashMap<>();
+    private final Map<Program, DeferredCheckpoint> deferredCheckpoints = new IdentityHashMap<>();
+    private Thread checkpointWorker;
+    private Map<String, Object> backgroundCheckpointResult;
+    private volatile java.util.function.Supplier<Runnable> nativeWorkCompletionSupplier = () -> null;
+    private final List<DeferredCheckpoint> completedCheckpointScopes = new ArrayList<>();
 
     /**
      * Create a new HeadlessProgramProvider.
@@ -1191,6 +1204,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
     private void addVersionControlStatus(DomainFile file, Map<String, Object> out)
             throws IOException {
         Program program = versionControlProgram(file);
+        out.put("file_id", file.getFileID());
         out.put("local_version", file.getVersion());
         out.put("checked_out", file.isCheckedOut());
         out.put("checked_out_exclusive", file.isCheckedOutExclusive());
@@ -1914,6 +1928,322 @@ public class HeadlessProgramProvider implements ProgramProvider {
             }
         }
         return busy == null ? List.of() : busy;
+    }
+
+    /**
+     * Persist only changed, safely-owned objects. This never publishes a repository version,
+     * ends a transaction, or releases a native checkout. Busy objects remain live and are
+     * retried by a worker scoped strictly to those objects, not by an idle lease heartbeat.
+     */
+    public Map<String, Object> checkpointWriteWork(Path directory, String operation) {
+        Map<String, Object> result;
+        synchronized (this) {
+            result = checkpointWriteWork(directory, operation, new ArrayList<>(openPrograms.values()));
+        }
+        drainCheckpointCallbacks();
+        return result;
+    }
+
+    /**
+     * The request-local supplier must be lock-free: it is captured under this provider's
+     * monitor. Its returned callback (or null) is invoked only outside that monitor.
+     */
+    public void setNativeWorkCompletionSupplier(java.util.function.Supplier<Runnable> supplier) {
+        nativeWorkCompletionSupplier = java.util.Objects.requireNonNull(supplier);
+    }
+
+    private Map<String, Object> checkpointWriteWork(Path directory, String operation,
+            Collection<Program> programs) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        List<Map<String, Object>> saved = new ArrayList<>();
+        List<Map<String, Object>> pending = new ArrayList<>();
+        List<Map<String, Object>> failures = new ArrayList<>();
+        out.put("success", false);
+        out.put("deferred", false);
+        out.put("checkpoint_id", null);
+        out.put("programs", saved);
+        out.put("latest_by_program", Map.of());
+        String logicalOperation = operation != null && operation.matches("[A-Za-z0-9_./-]{1,100}")
+            ? operation : "write";
+        ProjectLocator locator = project == null ? null : project.getProjectData().getProjectLocator();
+        String projectIdentity = locator == null ? "" : locator.toString();
+        try (WriteCheckpointStore store = new WriteCheckpointStore(directory, locator)) {
+            out.put("checkpoint_id", store.lastId());
+            out.put("latest_by_program", store.latestByProgram(projectIdentity));
+            for (Program program : programs) {
+                WriteCheckpointStore.Entry entry = null;
+                try {
+                    DomainFile file = program.getDomainFile();
+                    boolean transientProgram = !isPersistedWriteBatchProgram(file);
+                    boolean dirty = program.isChanged() || (file != null && file.isChanged());
+                    WriteCheckpointStore.Entry unrecorded = unrecordedCheckpoints.get(program);
+                    // Analysis may be admitted before its first change. A clean-but-active
+                    // object still needs a scoped durability boundary when native work ends.
+                    boolean nativeBusy = !program.isClosed() && (program.isLocked()
+                        || program.getCurrentTransactionInfo() != null || program.hasTerminatedTransaction()
+                        || program.getSynchronizedDomainObjects() != null || (file != null && file.isBusy())
+                        || (AutoAnalysisManager.hasAutoAnalysisManager(program)
+                            && AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()));
+                    if (!dirty && !transientProgram && unrecorded == null && !nativeBusy) {
+                        finishDeferredCheckpoint(program);
+                        continue;
+                    }
+                    String busy = checkpointBusyReason(program);
+                    if (busy != null) {
+                        Map<String, Object> item = checkpointProgramIdentity(program);
+                        item.put("reason", busy);
+                        if (program.isClosed()) {
+                            item.put("error", "Program closed before pending work became durable.");
+                            failures.add(item);
+                            finishDeferredCheckpoint(program);
+                        } else {
+                            pending.add(item);
+                            deferredCheckpoints.computeIfAbsent(program, ignored ->
+                                new DeferredCheckpoint(directory, logicalOperation, nativeWorkCompletionSupplier.get()));
+                        }
+                        continue;
+                    }
+                    if (!program.lock("Durable MCP write checkpoint")) {
+                        Map<String, Object> item = checkpointProgramIdentity(program);
+                        item.put("reason", "active_transaction");
+                        pending.add(item);
+                        deferredCheckpoints.computeIfAbsent(program, ignored ->
+                            new DeferredCheckpoint(directory, logicalOperation, nativeWorkCompletionSupplier.get()));
+                        continue;
+                    }
+                    try {
+                        // Native modification locks nest. Validate ownership again after acquiring ours.
+                        requireCheckpointOwnership(program);
+                        long modification = program.getModificationNumber();
+                        WriteCheckpointStore.Entry previous = checkpointedPrograms.get(program);
+                        if (previous != null && previous.modification == modification
+                                && checkpointIdentityMatches(previous, program) && store.contains(previous)
+                                && (previous.snapshot_path == null
+                                    || java.nio.file.Files.isRegularFile(Path.of(previous.snapshot_path),
+                                        java.nio.file.LinkOption.NOFOLLOW_LINKS))) {
+                            finishDeferredCheckpoint(program);
+                            continue;
+                        }
+                        if (unrecorded != null && unrecorded.modification == modification
+                                && checkpointIdentityMatches(unrecorded, program)) {
+                            entry = unrecorded;
+                            if (entry.snapshot_path != null) store.syncSnapshot(Path.of(entry.snapshot_path));
+                        } else {
+                            entry = new WriteCheckpointStore.Entry();
+                            entry.project = file == null || file.getProjectLocator() == null
+                                ? projectIdentity : file.getProjectLocator().toString();
+                            entry.path = file == null ? program.getName() : file.getPathname();
+                            entry.file_id = file == null ? null : file.getFileID();
+                            entry.checkpoint_id = UUID.randomUUID().toString();
+                            entry.operation = logicalOperation;
+                            // Only the exact active project's writable backing file may receive a save.
+                            DomainFile backing = file == null || project == null ? null
+                                : project.getProjectData().getFile(file.getPathname());
+                            boolean nativeSave = dirty && !transientProgram && program.canSave()
+                                && file != null && file.isInWritableProject() && !file.isReadOnly()
+                                && locator != null && locator.equals(file.getProjectLocator())
+                                && backing != null && backing.getFileID() != null
+                                && backing.getFileID().equals(file.getFileID())
+                                && sameVersionControlFile(backing, file);
+                            if (nativeSave) {
+                                try {
+                                    program.save("MCP write checkpoint", monitor);
+                                    if (program.isChanged() || file.isChanged()) {
+                                        throw new IOException("Program still has unsaved changes after native save.");
+                                    }
+                                    entry.kind = "native_save";
+                                } catch (Exception saveError) {
+                                    // A failed save is not proof of durability. Preserve the live state independently.
+                                    entry.save_error = saveError.getClass().getSimpleName() + ": " + saveError.getMessage();
+                                }
+                            }
+                            if (entry.kind == null) {
+                                entry.kind = "snapshot";
+                                Path snapshot = store.snapshotPath(entry.checkpoint_id);
+                                entry.snapshot_path = snapshot.toString();
+                                program.saveToPackedFile(snapshot.toFile(), monitor);
+                                entry.modification = program.getModificationNumber();
+                                unrecordedCheckpoints.put(program, entry);
+                                store.syncSnapshot(snapshot);
+                            }
+                            entry.modification = program.getModificationNumber();
+                            // A manifest failure must not turn a successful native save into an invisible no-op.
+                            unrecordedCheckpoints.put(program, entry);
+                        }
+                        store.record(entry);
+                        checkpointedPrograms.put(program, entry);
+                        unrecordedCheckpoints.remove(program);
+                        finishDeferredCheckpoint(program);
+                        saved.add(entry.result());
+                        out.put("checkpoint_id", store.lastId());
+                        out.put("latest_by_program", store.latestByProgram(projectIdentity));
+                    } finally {
+                        program.unlock();
+                    }
+                } catch (Exception error) {
+                    Map<String, Object> item = checkpointProgramIdentity(program);
+                    item.put("error", error.getClass().getSimpleName() + ": " + error.getMessage());
+                    if (entry != null && entry.snapshot_path != null) {
+                        item.put("snapshot_path", entry.snapshot_path);
+                    }
+                    failures.add(item);
+                    finishDeferredCheckpoint(program);
+                }
+            }
+            out.put("success", failures.isEmpty() && pending.isEmpty());
+        } catch (Exception error) {
+            out.put("error", "Checkpoint storage failed (" + error.getClass().getSimpleName()
+                + "): " + error.getMessage());
+            out.put("code", "checkpoint_failed");
+            out.put("success", false);
+            // Stop scoped retries on storage failures; never replay uncertain native writes.
+            for (Program program : programs) {
+                if (checkpointBusyReason(program) == null || program.isClosed()) finishDeferredCheckpoint(program);
+            }
+        }
+        out.put("deferred", !pending.isEmpty());
+        if (!pending.isEmpty()) {
+            out.put("pending", pending);
+            if (!out.containsKey("error")) {
+                out.put("code", "checkpoint_deferred");
+                out.put("error", "Native work is not idle; checkpoint durability is pending.");
+            }
+        }
+        if (!failures.isEmpty()) {
+            out.put("failures", failures);
+            out.put("code", "checkpoint_failed");
+            out.put("error", "Checkpoint failed; live work and any snapshot output were retained.");
+        }
+        if (backgroundCheckpointResult != null) out.put("last_background_checkpoint", backgroundCheckpointResult);
+        startCheckpointWorker();
+        return out;
+    }
+
+    private boolean checkpointIdentityMatches(WriteCheckpointStore.Entry entry, Program program) {
+        DomainFile file = program.getDomainFile();
+        return java.util.Objects.equals(entry.path, file == null ? program.getName() : file.getPathname())
+            && java.util.Objects.equals(entry.file_id, file == null ? null : file.getFileID())
+            && java.util.Objects.equals(entry.project, file == null || file.getProjectLocator() == null
+                ? (project == null ? "" : project.getProjectData().getProjectLocator().toString())
+                : file.getProjectLocator().toString());
+    }
+
+    private Map<String, Object> checkpointProgramIdentity(Program program) {
+        DomainFile file = program.getDomainFile();
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("path", file == null ? program.getName() : file.getPathname());
+        item.put("file_id", file == null ? null : file.getFileID());
+        return item;
+    }
+
+    private void requireCheckpointOwnership(Program program) throws IOException {
+        List<Object> consumers = program.getConsumerList();
+        if (consumers.size() != 1 || consumers.get(0) != this) {
+            throw new IOException("Program has foreign consumers; no save or snapshot was attempted.");
+        }
+        DomainFile file = program.getDomainFile();
+        if (file != null) {
+            for (Object consumer : file.getConsumers()) {
+                if (consumer != this) throw new IOException("Project file has foreign consumers.");
+            }
+        }
+    }
+
+    private String checkpointBusyReason(Program program) {
+        if (program.isClosed()) return "closed_program";
+        try {
+            requireIdleVersionControlProgram(program);
+            requireCheckpointOwnership(program);
+            DomainFile file = program.getDomainFile();
+            if (file != null && file.isBusy()) return "domain_file_busy";
+            return null;
+        } catch (IOException busy) {
+            return busy.getMessage();
+        }
+    }
+
+    private static final class DeferredCheckpoint {
+        final Path directory;
+        final String operation;
+        final Runnable completion;
+
+        DeferredCheckpoint(Path directory, String operation, Runnable completion) {
+            this.directory = directory;
+            this.operation = operation;
+            this.completion = completion;
+        }
+    }
+
+    private void finishDeferredCheckpoint(Program program) {
+        DeferredCheckpoint scope = deferredCheckpoints.remove(program);
+        if (scope != null) completedCheckpointScopes.add(scope);
+    }
+
+    /** Completion callbacks must never run under the provider monitor. */
+    private void drainCheckpointCallbacks() {
+        List<DeferredCheckpoint> completed;
+        synchronized (this) {
+            completed = new ArrayList<>(completedCheckpointScopes);
+            completedCheckpointScopes.clear();
+        }
+        for (DeferredCheckpoint scope : completed) {
+            if (scope.completion != null) scope.completion.run();
+        }
+    }
+
+    private void startCheckpointWorker() {
+        if (deferredCheckpoints.isEmpty() || checkpointWorker != null) return;
+        checkpointWorker = new Thread(() -> {
+            boolean restart = false;
+            try {
+                while (true) {
+                    Map<Program, DeferredCheckpoint> ready = new IdentityHashMap<>();
+                    synchronized (HeadlessProgramProvider.this) {
+                        if (deferredCheckpoints.isEmpty()) {
+                            restart = true; // Only a clean drain may hand newly queued work to another worker.
+                            return;
+                        }
+                        for (Map.Entry<Program, DeferredCheckpoint> task : deferredCheckpoints.entrySet()) {
+                            if (checkpointBusyReason(task.getKey()) == null || task.getKey().isClosed()) {
+                                ready.put(task.getKey(), task.getValue());
+                            }
+                        }
+                        for (Program program : ready.keySet()) finishDeferredCheckpoint(program);
+                    }
+                    for (Map.Entry<Program, DeferredCheckpoint> task : ready.entrySet()) {
+                        synchronized (HeadlessProgramProvider.this) {
+                            DeferredCheckpoint request = task.getValue();
+                            backgroundCheckpointResult = null;
+                            backgroundCheckpointResult = checkpointWriteWork(request.directory,
+                                request.operation, List.of(task.getKey()));
+                            if (!Boolean.TRUE.equals(backgroundCheckpointResult.get("success"))
+                                    && !Boolean.TRUE.equals(backgroundCheckpointResult.get("deferred"))) {
+                                Msg.error(this, "Deferred checkpoint failed: " + backgroundCheckpointResult);
+                            }
+                        }
+                    }
+                    drainCheckpointCallbacks();
+                    Thread.sleep(250);
+                }
+            } catch (InterruptedException interrupted) {
+                restart = false;
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException | LinkageError error) {
+                restart = false;
+                synchronized (HeadlessProgramProvider.this) {
+                    backgroundCheckpointResult = Map.of("success", false, "code", "checkpoint_failed",
+                        "error", error.getClass().getSimpleName() + ": " + error.getMessage());
+                }
+                Msg.error(this, "Deferred checkpoint worker failed; live work was retained.", error);
+            } finally {
+                synchronized (HeadlessProgramProvider.this) {
+                    checkpointWorker = null;
+                    if (restart) startCheckpointWorker();
+                }
+            }
+        }, "ghidra-mcp-pending-checkpoint");
+        checkpointWorker.setDaemon(true);
+        checkpointWorker.start();
     }
 
     /**
