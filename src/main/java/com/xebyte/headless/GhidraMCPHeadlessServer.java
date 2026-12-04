@@ -123,6 +123,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
 
         // Start the HTTP server
         startServer();
+        programProvider.startRepositoryProbe();
 
         // Keep running until interrupted
         Runtime.getRuntime().addShutdownHook(new Thread(this::stop));
@@ -646,13 +647,16 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
             server = null;
         }
 
+        if (programProvider != null) {
+            programProvider.stopRepositoryProbe();
+        }
+
         if (serverManager != null && serverManager.isConnected()) {
             System.out.println("Disconnecting from Ghidra server...");
             serverManager.disconnect();
         }
 
         if (programProvider != null) {
-            programProvider.stopRepositoryProbe();
             try {
                 System.out.println("Closing programs...");
                 programProvider.closeAllPrograms();

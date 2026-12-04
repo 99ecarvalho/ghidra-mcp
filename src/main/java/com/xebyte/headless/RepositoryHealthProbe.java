@@ -1,71 +1,56 @@
 package com.xebyte.headless;
 
 import ghidra.framework.client.RepositoryAdapter;
+import ghidra.framework.model.Project;
 
 import java.io.IOException;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
-/** Readiness checks share one native probe; a hung RMI call never accumulates work. */
+/** Samples the shared repository off the HTTP pool, even when no health clients are polling. */
 final class RepositoryHealthProbe implements AutoCloseable {
-    // Leave room for TLS/RMI round trips on remote links, below the launcher's 3 s limit.
-    private static final long WAIT_MILLIS = 1_000;
-    private static final long CACHE_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private static final long REFRESH_SECONDS = 1;
+    private static final long MAX_AGE_NANOS = TimeUnit.SECONDS.toNanos(3);
 
-    private final ExecutorService worker = Executors.newSingleThreadExecutor(task -> {
+    private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(task -> {
         Thread thread = new Thread(task, "ghidra-mcp-repository-health");
         thread.setDaemon(true);
         return thread;
     });
-    private RepositoryAdapter target;
-    private Future<Sample> pending;
+    private volatile Sample lastSuccess;
 
-    private record Sample(boolean reachable, long expiresAt) {}
+    private record Sample(Project project, long completedAt) {}
 
-    boolean reachable(RepositoryAdapter repository) {
-        Future<Sample> current = select(repository);
-        if (current == null) return false;
-        try {
-            return current.get(WAIT_MILLIS, TimeUnit.MILLISECONDS).reachable();
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            return false;
-        } catch (ExecutionException | TimeoutException unavailable) {
-            return false;
-        }
+    void start(Supplier<Project> activeProject) {
+        // Fixed delay: a stuck native call occupies only this worker and never queues another probe.
+        worker.scheduleWithFixedDelay(() -> refresh(activeProject), 0, REFRESH_SECONDS, TimeUnit.SECONDS);
     }
 
-    private synchronized Future<Sample> select(RepositoryAdapter repository) {
-        if (worker.isShutdown()) return null;
-        if (pending != null) {
-            // Don't cancel on an HTTP timeout: RMI may still be blocked in native I/O.
-            if (!pending.isDone()) return target == repository ? pending : null;
-            if (target == repository && pending.state() == Future.State.SUCCESS
-                    && System.nanoTime() - pending.resultNow().expiresAt() < 0) {
-                return pending;
+    boolean reachable(Project project) {
+        Sample sample = lastSuccess;
+        return sample != null && sample.project() == project
+            && System.nanoTime() - sample.completedAt() < MAX_AGE_NANOS;
+    }
+
+    private void refresh(Supplier<Project> activeProject) {
+        Project project = activeProject.get();
+        try {
+            RepositoryAdapter repository = project == null ? null : project.getProjectData().getRepository();
+            // isConnected checks a cached handle; folderExists confirms the repository responds.
+            if (repository != null && repository.isConnected() && repository.folderExists("/")) {
+                lastSuccess = new Sample(project, System.nanoTime());
+                return;
             }
+        } catch (IOException | RuntimeException unavailable) {
+            // Report failure without stopping future samples (including during a project close).
         }
-        target = repository;
-        pending = worker.submit(() -> {
-            boolean reachable;
-            try {
-                // isConnected only checks for a cached handle. This is a real
-                // repository read without enumerating files or loading a program.
-                reachable = repository.isConnected() && repository.folderExists("/");
-            } catch (IOException | IllegalStateException unavailable) {
-                reachable = false;
-            }
-            return new Sample(reachable, System.nanoTime() + CACHE_NANOS);
-        });
-        return pending;
+        lastSuccess = null;
     }
 
     @Override
-    public synchronized void close() {
+    public void close() {
         worker.shutdownNow();
     }
 }
