@@ -7,6 +7,16 @@ from . import write_context
 from .write_plan_backend import BackendError, PinnedBackend, safe_result
 from .write_plan_store import PlanError, PlanStore, reject_credentials
 
+_LEASE_ATTEMPTS = 8
+_LEASE_RETRY_SECONDS = 1
+_LEASE_CONTENTION_CODES = frozenset({
+    "write_batch_busy", "write_batch_waiting_turn", "write_batch_operation_active",
+})
+
+
+class _LeaseContended(Exception):
+    """An explicit refusal to issue a lease, before any group work."""
+
 
 def save_write_plan(plan):
     return {"success": True, **PlanStore().save(plan)}
@@ -21,11 +31,15 @@ def _record(store, doc, **changes):
     store.record(doc)
 
 
-def _validate_status(status, plan, version):
+def _validate_revision(status, plan, version):
     if status.get("file_id") != plan["file_id"]:
         raise PlanError("File identity conflict; proposals preserved without applying")
     if status.get("local_version") != version or status.get("server_version") != version:
         raise PlanError("Repository version conflict; reanalyze and create a new proposal")
+
+
+def _validate_status(status, plan, version):
+    _validate_revision(status, plan, version)
     if status.get("busy") or status.get("recovery_available"):
         raise PlanError("Native work/recovery requires explicit operator review")
 
@@ -69,24 +83,38 @@ def _release_clean_checkout(backend, store, doc, batch, status):
         store.record(doc)
 
 
-def _group(backend, store, doc, batch, proposal, prepared, recover):
+def _acquire_group_lease(backend, owner, recover, cancel):
+    for attempt in range(_LEASE_ATTEMPTS):
+        if cancel.is_set():
+            return None
+        try:
+            return backend.request("POST", "/begin_write_batch", {
+                "owner": owner, "ttl_seconds": 300, "recover": recover})
+        except BackendError as exc:
+            # A lost response may have granted a lease. Only a confirmed
+            # admission refusal is safe to retry; never retry a native write.
+            code = exc.response.get("code")
+            if exc.response.get("success") is not False or code not in _LEASE_CONTENTION_CODES:
+                raise
+            if cancel.is_set():
+                return None
+            if attempt == _LEASE_ATTEMPTS - 1:
+                raise _LeaseContended(code) from exc
+            if cancel.wait(_LEASE_RETRY_SECONDS):
+                return None
+
+
+def _group(backend, store, doc, batch, proposal, prepared, recover, cancel):
     plan, journal = doc["plan"], doc["journal"]
     path = plan["program_path"]
     expected = journal.get("expected_version", plan["base_version"])
-    status = backend.status(path)
-    _validate_status(status, plan, expected)
+    _validate_revision(backend.status(path), plan, expected)
     continuing = batch["state"] == "checked_out"
-    if continuing:
-        if not recover:
-            raise PlanError("Partial group retained; review and pass recover=true to continue confirmed steps")
-        if not status.get("checked_out_exclusive") or status.get("checkout_id") != batch.get("checkout_id"):
-            raise PlanError("Recovery checkout identity changed; do not adopt someone else's work")
-    elif status.get("checked_out") or not _clean(status):
-        raise PlanError("Preexisting native work is not owned by this group; it will not be published or discarded")
-
-    # Acquisition is finite. No timer, keepalive task, or idle daemon renews it.
-    lease = backend.request("POST", "/begin_write_batch", {
-        "owner": plan["owner"], "ttl_seconds": 300, "recover": recover})
+    if continuing and not recover:
+        raise PlanError("Partial group retained; review and pass recover=true to continue confirmed steps")
+    lease = _acquire_group_lease(backend, plan["owner"], recover, cancel)
+    if lease is None:
+        return False
     token = lease.get("write_token")
     if not isinstance(token, str) or not token:
         raise PlanError("Backend did not grant a write capability")
@@ -95,13 +123,15 @@ def _group(backend, store, doc, batch, proposal, prepared, recover):
         try:
             batch["lease_released"] = False
             store.record(doc)
+            if cancel.is_set():
+                return False
             status = backend.status(path)
             _validate_status(status, plan, expected)
             if continuing:
                 if status.get("checkout_id") != batch.get("checkout_id") or not status.get("checked_out_exclusive"):
                     raise PlanError("Recovery checkout changed after lease acquisition")
             elif status.get("checked_out") or not _clean(status):
-                raise PlanError("Native work appeared before exclusive checkout")
+                raise PlanError("Preexisting native work is not owned by this group; it will not be published or discarded")
             _check_intervening(backend, store, doc)
             if not continuing:
                 batch["state"] = "checkout_started"
@@ -230,15 +260,18 @@ def _apply(plan_id, recover, cancel, store=None, backend_factory=PinnedBackend):
                     raise PlanError("Uncertain native lifecycle operation; explicitly resolve $checkout or $commit")
                 if any(step["state"] == "started" for step in batch["steps"].values()):
                     raise PlanError("Uncertain operation will not replay; use resolve_write_plan_step after review")
+            journal.pop("error", None)
+            journal.pop("lease_code", None)
             _record(store, doc, state="applying", target=backend.target)
             for proposal in plan["batches"]:
                 batch = journal["batches"][proposal["id"]]
                 if batch["state"] == "committed":
                     continue
                 if cancel.is_set():
-                    _record(store, doc, state="cancelled")
                     break
-                yielded = _group(backend, store, doc, batch, proposal, prepared[proposal["id"]], recover)
+                yielded = _group(backend, store, doc, batch, proposal, prepared[proposal["id"]], recover, cancel)
+                if cancel.is_set() and batch["state"] != "committed":
+                    break
                 if yielded and any(item["state"] != "committed" for item in journal["batches"].values()):
                     _record(store, doc, state="yielded")
                     break
@@ -248,6 +281,9 @@ def _apply(plan_id, recover, cancel, store=None, backend_factory=PinnedBackend):
             if cancel.is_set() and journal["state"] != "completed":
                 _record(store, doc, state="cancelled")
             return {"success": journal["state"] == "completed", "code": journal["state"], **doc}
+        except _LeaseContended as exc:
+            _record(store, doc, state="waiting_for_lease", lease_code=str(exc))
+            return {"success": False, "code": "waiting_for_lease", **doc}
         except Exception as exc:
             diagnostic = str(safe_result(str(exc)))
             _record(store, doc, state="needs_review", error=diagnostic)

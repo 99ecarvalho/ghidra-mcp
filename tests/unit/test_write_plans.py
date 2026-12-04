@@ -52,6 +52,7 @@ class FakeHTTP:
         self.partial_response = False
         self.yield_requested = False
         self.clock = 0
+        self.on_begin = None
 
     def status(self):
         return {"success": True, "file_id": self.file_id, "local_version": self.version,
@@ -79,6 +80,8 @@ class FakeHTTP:
             assert params == {"path": "/Delta"}
             result = self.status()
         elif endpoint == "/begin_write_batch":
+            if self.on_begin:
+                self.on_begin()
             if self.active:
                 return json.dumps({"success": False, "code": "write_batch_busy"}), 423
             assert write_context.current_token() is None
@@ -250,7 +253,7 @@ def test_existing_native_work_is_neither_published_nor_discarded(environment):
     result = apply(save(), recover=True)
     assert not result["success"] and environment.checkout == 999
     assert environment.commits == 0 and environment.writes == 0
-    assert "/begin_write_batch" not in environment.endpoints()
+    assert not environment.active
 
 
 @pytest.mark.parametrize("change", ["endpoint", "program", "unknown"])
@@ -460,13 +463,78 @@ def test_default_database_is_outside_project(monkeypatch, tmp_path):
     assert database_path() == tmp_path / "state" / "ghidra-mcp" / "write-plans.sqlite3"
 
 
-def test_waiting_owner_cannot_be_bypassed_by_retrying_begin(environment):
+def test_contended_plan_returns_waiting_and_resumes_same_plan(environment, monkeypatch):
+    monkeypatch.setattr(write_plans, "_LEASE_RETRY_SECONDS", 0)
     environment.active = True
-    result = apply(save())
-    assert not result["success"]
+    plan_id = save()
+    result = apply(plan_id)
+    assert result["code"] == "waiting_for_lease"
+    assert result["journal"]["lease_code"] == "write_batch_busy"
+    assert result["journal"]["batches"]["group-0"]["state"] == "pending"
     assert environment.writes == 0 and environment.commits == 0
-    assert environment.endpoints().count("/begin_write_batch") == 1
+    assert environment.endpoints().count("/begin_write_batch") == 8
     assert "/end_write_batch" not in environment.endpoints()
+    environment.active = False
+    result = apply(plan_id)
+    assert result["code"] == "completed" and "lease_code" not in result["journal"]
+    assert environment.writes == 2 and environment.commits == 1
+
+
+def test_short_contention_retries_even_while_another_plan_has_a_checkout(environment, monkeypatch):
+    monkeypatch.setattr(write_plans, "_LEASE_RETRY_SECONDS", 0)
+    environment.active = True
+    environment.checkout = 999
+    environment.modified = True
+
+    def finish_other_plan():
+        if environment.endpoints().count("/begin_write_batch") == 3:
+            environment.active = environment.modified = False
+            environment.checkout = None
+
+    environment.on_begin = finish_other_plan
+    assert apply(save())["code"] == "completed"
+    assert environment.endpoints().count("/begin_write_batch") == 3
+    assert environment.commits == 1
+
+
+def test_contended_plan_rechecks_version_after_acquiring_lease(environment, monkeypatch):
+    monkeypatch.setattr(write_plans, "_LEASE_RETRY_SECONDS", 0)
+    environment.active = True
+
+    def publish_other_plan():
+        if environment.endpoints().count("/begin_write_batch") == 2:
+            environment.version += 1
+            environment.active = False
+
+    environment.on_begin = publish_other_plan
+    result = apply(save())
+    assert result["code"] == "needs_review" and "version conflict" in result["journal"]["error"]
+    assert "/server/version_control/checkout" not in environment.endpoints()
+    assert not environment.active
+
+
+def test_uncertain_admission_is_not_retried(environment):
+    def lose_reply():
+        environment.active = True
+        raise ConnectionError("Lost lease response")
+
+    environment.on_begin = lose_reply
+    assert apply(save())["code"] == "needs_review"
+    assert environment.endpoints().count("/begin_write_batch") == 1
+    assert "/server/version_control/checkout" not in environment.endpoints()
+
+
+@pytest.mark.parametrize("granted", [False, True])
+def test_cancelled_admission_never_starts_group(environment, granted):
+    cancelled = threading.Event()
+    environment.active = not granted
+    environment.on_begin = cancelled.set
+    result = write_plans._apply(save(), False, cancelled)
+    assert result["code"] == "cancelled"
+    assert environment.endpoints().count("/begin_write_batch") == 1
+    assert "/server/version_control/checkout" not in environment.endpoints()
+    assert ("/end_write_batch" in environment.endpoints()) == granted
+    assert environment.active is not granted
 
 
 def test_cancel_before_first_group_acquires_nothing(environment):
