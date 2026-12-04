@@ -23,6 +23,11 @@ Complete version history for the Ghidra MCP Server project.
 - The MCP bridge forwards explicit tokens in request-local headers, isolates
   callers sharing a bridge, rejects unsupported backends, and does not replay
   uncertain writes.
+- Headless `/server/version_control/add` now publishes the initial revision of a
+  private Program in the active shared project. It requires the project's write
+  permission and batch lease, refuses existing repository paths, and leaves no
+  checkout. It is available in the MCP schema; use a separate exclusive checkout
+  for later edits.
 
 ### Added
 

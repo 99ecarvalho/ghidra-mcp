@@ -557,12 +557,6 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                 () -> programProvider.undoCheckoutProgram(params.get("path"), keepCopy)));
         });
 
-        safeContext("/server/version_control/add", exchange -> {
-            Map<String, String> params = parsePostParams(exchange);
-            sendResponse(exchange, serverManager.addToVersionControl(
-                params.get("repo"), params.get("path"), params.get("comment")));
-        });
-
         safeContext("/server/version_history", exchange -> {
             Map<String, String> params = parseQueryParams(exchange);
             sendResponse(exchange, serverManager.getVersionHistory(params.get("repo"), params.get("path")));

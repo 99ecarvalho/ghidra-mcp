@@ -716,6 +716,61 @@ public class HeadlessProgramProvider implements ProgramProvider {
     }
 
     /**
+     * Publish a new private Program in the active shared project, without retaining a
+     * checkout. Close the saved object first: the SDK forces a checkout for open Programs.
+     */
+    public synchronized Map<String, Object> addProgramToVersionControl(String path,
+            String repoName, String comment, boolean keepCheckedOut) {
+        Map<String, Object> out = versionControlResult();
+        VersionControlProgram opened = null;
+        DomainFile file = null;
+        try {
+            RepositoryAdapter repository = requireConnectedProjectRepository();
+            if (repoName != null && !repoName.isEmpty() && !repoName.equals(repository.getName())) {
+                throw new IOException("repo must match the current project's repository.");
+            }
+            if (keepCheckedOut) {
+                throw new IOException("Publish first, then request an exclusive checkout separately.");
+            }
+            if (!repository.getUser().hasWritePermission()) {
+                throw new IOException("Publishing requires write permission on the active repository.");
+            }
+            file = resolveProjectProgram(path, false, out);
+            requireWritableVersionControlFile(file);
+            if (file.isVersioned() || file.isHijacked() ||
+                    repository.getItem(file.getParent().getPathname(), file.getName()) != null) {
+                throw new IOException("A repository item already exists at this path; it was not replaced.");
+            }
+            if (!file.canAddToRepository()) {
+                throw new IOException("Program cannot be added to the active repository.");
+            }
+            String initialComment = comment == null ? "" : comment;
+            opened = lockVersionControlProgram(file, true);
+            saveVersionControlProgram(opened, initialComment);
+            releaseVersionControlProgram(opened, out);
+            requireClosedVersionControlFile(file);
+
+            // An exception after dispatch can mean an upload whose response was lost.
+            // Report uncertainty, and never retry, overwrite, or delete the local copy here.
+            out.put("status", "publication_unknown");
+            file.addToVersionControl(initialComment, false, monitor);
+            addVersionControlStatus(file, out);
+            out.put("status", "published");
+            if (!file.isVersioned() || file.isCheckedOut()) {
+                throw new IOException("Publication did not leave a versioned Program without a checkout.");
+            }
+            reopenVersionControlProgram(file, opened, out);
+            out.put("open", file.isOpen() || versionControlProgram(file) != null);
+            out.put("success", true);
+        } catch (Exception e) {
+            versionControlFailure("Publish", e, file, opened, out);
+        } finally {
+            unlockVersionControlProgram(opened);
+        }
+        return out;
+    }
+
+    /**
      * Acquire an exclusive checkout in the active project's local store.
      * A server checkout belonging to another project is never treated as ours.
      */
@@ -918,19 +973,34 @@ public class HeadlessProgramProvider implements ProgramProvider {
         return out;
     }
 
-    private DomainFile resolveVersionControlFile(String path, boolean useCurrent,
-            Map<String, Object> out) throws IOException {
+    private RepositoryAdapter requireConnectedProjectRepository() throws IOException {
         if (project == null) {
             throw new IOException("No project open. Call /open_project first.");
         }
-        ProjectData data = project.getProjectData();
-        RepositoryAdapter repository = data.getRepository();
+        RepositoryAdapter repository = project.getProjectData().getRepository();
         if (repository == null) {
             throw new IOException("Active project is not bound to a Ghidra Server repository.");
         }
         if (!repository.isConnected()) {
             throw new IOException("Active project's repository is not connected.");
         }
+        return repository;
+    }
+
+    private DomainFile resolveVersionControlFile(String path, boolean useCurrent,
+            Map<String, Object> out) throws IOException {
+        requireConnectedProjectRepository();
+        DomainFile file = resolveProjectProgram(path, useCurrent, out);
+        if (!file.isVersioned() || file.isHijacked()) {
+            throw new IOException("File is not a versioned Program or has a private hijacking copy.");
+        }
+        serverItem(file); // A live lookup fails explicitly on missing files or connectivity errors.
+        return file;
+    }
+
+    private DomainFile resolveProjectProgram(String path, boolean useCurrent,
+            Map<String, Object> out) throws IOException {
+        ProjectData data = project.getProjectData();
         Program selected = null;
         if (useCurrent && (path == null || path.isEmpty())) {
             selected = currentProgram;
@@ -969,13 +1039,9 @@ public class HeadlessProgramProvider implements ProgramProvider {
         if (file.isLink() || objectClass == null || !Program.class.isAssignableFrom(objectClass)) {
             throw new IOException("Path must identify a Program, not a link or another content type.");
         }
-        if (!file.isVersioned() || file.isHijacked()) {
-            throw new IOException("File is not a versioned Program or has a private hijacking copy.");
-        }
         if (selected != null && !sameVersionControlFile(file, selected.getDomainFile())) {
             throw new IOException("Current program is not the resolved project file.");
         }
-        serverItem(file); // A live lookup fails explicitly on missing files or connectivity errors.
         return file;
     }
 

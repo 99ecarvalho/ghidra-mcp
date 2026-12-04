@@ -212,6 +212,17 @@ public class HeadlessManagementService {
         return Response.ok(body);
     }
 
+    @McpTool(path = "/server/version_control/add", method = "POST",
+            description = "Publish a new private Program in the active shared project. Requires a write-batch token and a writable repository. Saves edits, creates the initial version without checkout, and refuses an existing repository path. Do not retry an uncertain publication; inspect version-control status first.",
+            category = "headless")
+    public Response addProgramToVersionControl(
+            @Param(value = "path", source = ParamSource.BODY, description = "Exact absolute path of a new private Program in the active project") String path,
+            @Param(value = "repo", source = ParamSource.BODY, defaultValue = "", description = "Optional assertion of the active repository name") String repo,
+            @Param(value = "comment", source = ParamSource.BODY, defaultValue = "", description = "Initial version comment") String comment,
+            @Param(value = "keepCheckedOut", source = ParamSource.BODY, defaultValue = "false", description = "Must be false; request an exclusive checkout separately if needed") boolean keepCheckedOut) {
+        return Response.ok(programProvider.addProgramToVersionControl(path, repo, comment, keepCheckedOut));
+    }
+
     @McpTool(path = "/checkin_program", method = "POST", description = "Check an exact project program path in to the shared Ghidra Server. Requires a server-bound project and a local checkout. Saves pending edits safely and reports the observed version and checkout state; a no-change checkin does not claim a new version.", category = "headless")
     public Response checkinProgram(
             @Param(value = "path", source = ParamSource.BODY, description = "Exact program path within the current server-bound project (e.g. '/scratch/writetest'); empty uses the current program only if it belongs to that project") String path,

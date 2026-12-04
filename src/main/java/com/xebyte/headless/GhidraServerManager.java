@@ -388,34 +388,6 @@ public class GhidraServerManager {
     }
 
     /**
-     * Add a file to version control.
-     *
-     * @param repoName Repository name
-     * @param filePath File path within the repository
-     * @param comment Initial version comment
-     * @return JSON string with result
-     */
-    public String addToVersionControl(String repoName, String filePath, String comment) {
-        if (!connected || serverAdapter == null) {
-            return "{\"error\": \"Not connected to server.\"}";
-        }
-        try {
-            RepositoryAdapter repo = getRepository(repoName);
-            if (repo == null) {
-                return "{\"error\": \"Repository not found: " + escapeJson(repoName) + "\"}";
-            }
-            // Adding to version control is done via DomainFile on the client side;
-            // here we verify the repository is accessible
-            return "{\"status\": \"repository_verified\", \"repository\": \"" + escapeJson(repoName) +
-                   "\", \"path\": \"" + escapeJson(filePath) +
-                   "\", \"note\": \"Use the project's DomainFile to complete add-to-version-control.\"}";
-        } catch (Exception e) {
-            lastError = e.getMessage();
-            return "{\"error\": \"Add to version control failed: " + escapeJson(e.getMessage()) + "\"}";
-        }
-    }
-
-    /**
      * Get the version history of a file in the repository.
      *
      * @param repoName Repository name
