@@ -2651,14 +2651,14 @@
     {
       "path": "/server/version_control/add",
       "method": "POST",
-      "category": "server",
+      "category": "headless",
       "params": [
-        "repo",
         "path",
+        "repo",
         "comment",
         "keepCheckedOut"
       ],
-      "description": "Add a file to version control"
+      "description": "Publish a new private Program to the active shared project under a write batch, without retaining a checkout. Refuses an existing repository path."
     },
     {
       "path": "/server/version_control/checkin",
