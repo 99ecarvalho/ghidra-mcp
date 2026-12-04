@@ -44,7 +44,10 @@ def get_write_plan(plan_id: str) -> str:
 async def apply_write_plan(plan_id: str, recover: bool = False) -> str:
     """Apply finite coherent groups, checkpoint each write, check in and release.
 
-    Cancellation/yield stops at group boundaries. Uncertain writes never replay.
+    Lease contention is retried briefly. On waiting_for_lease, retry the same
+    plan ID later; no uncertain write needs review. Cancellation while waiting
+    stops promptly, and a started group stops at a safe boundary.
+    Uncertain writes never replay.
     recover=true explicitly continues reviewed, identified retained native work.
     """
     try:

@@ -18,7 +18,8 @@ public final class WriteBatchManager {
     public static final int DEFAULT_TTL_SECONDS = 300;
     public static final int MAX_TTL_SECONDS = 300;
     public static final int YIELD_AFTER_SECONDS = 1800;
-    public static final int WAITER_TTL_SECONDS = 300;
+    // Queue priority proves recent interest, not ownership or an inactivity allowance.
+    private static final int WAITER_TTL_SECONDS = 5;
     private static final long SECOND = 1_000_000_000L;
     private static final Logger LOG = Logger.getLogger(WriteBatchManager.class.getName());
     private static final String ACTIVE_HINT =

@@ -1241,12 +1241,14 @@ Read-only research does not refresh or require a write lease.
 
 There is no absolute 30-minute cutoff. After 30 minutes with a live contender,
 status requests a cooperative handoff: finish the current coherent group,
-checkpoint/check in, and release. Waiting claims expire too; a live waiting actor
-gets priority over the previous holder immediately reacquiring. Status exposes
-diagnostic owner labels and `yield_requested`, never capability tokens.
+checkpoint/check in, and release. A contender keeps its queue position only
+while it retries admission; a waiting entry expires five seconds after its
+last attempt, independently of the current holder's lease. Live contenders
+keep first-come order and have priority over the previous holder reacquiring.
+Status exposes diagnostic owner labels and `yield_requested`, never tokens.
 
 After expiry, old tokens cannot write, renew, or release a successor's batch.
-An idle batch with no pending work can be acquired by another agent immediately.
+An idle batch with no pending work is available in live queue order.
 If a checkout, dirty data, or recovery data remains, inspect the reported pending
 work and call `begin_write_batch(..., recover=true)` only when explicitly taking
 responsibility for it. Ending or expiring a lease never publishes, discards,
@@ -1280,9 +1282,11 @@ For long LLM sessions, separate research from application:
    after exclusive checkout, and applies only supported same-program annotation,
    naming, and type operations. Each completed operation is checkpointed; a
    complete group is checked in and both native and local ownership are released.
-4. A changed target pauses the plan for review, rather than silently rebasing
-   proposals. Cancellation stops at a safe group boundary. There is no independent
-   process-alive renewal loop.
+4. The bridge retries explicit lease contention briefly without touching the
+   program. If it returns `waiting_for_lease`, call `apply_write_plan` again
+   with the same ID. A changed target still requires review, not a silent
+   rebase. Cancellation stops waiting or finishes the current safe group;
+   there is no process-alive renewal loop.
 5. An uncertain write is never replayed automatically. Inspect the saved results
    and checkpoint, then use `resolve_write_plan_step` to record an explicitly
    reviewed disposition before resuming. Partial/uncertain groups are not

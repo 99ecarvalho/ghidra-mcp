@@ -42,6 +42,9 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- Abandoned lease contenders no longer reserve an idle MCP for minutes.
+  Durable plans briefly retry known contention and return `waiting_for_lease`
+  for safe resumption if it persists; ambiguous writes still require review.
 - Headless shared-project checkout, checkin, and undo now act on the exact
   program path in the current server-bound project. Checkout is exclusive and
   attached to the local project; an optional `repo` must match that project's

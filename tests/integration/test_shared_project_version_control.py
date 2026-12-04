@@ -212,7 +212,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         probe = Path(__file__).with_name("write_plan_probe.py")
         result = subprocess.run([sys.executable, str(probe)], env=env, text=True,
                                 input=json.dumps({"url": "http://127.0.0.1:18201", "mode": mode, **arguments}),
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=35)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
@@ -224,9 +224,20 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         # Each probe is a new bridge process: proposals must survive the research task exiting.
         loaded = self.plan_probe("get", plan_id=created["plan_id"])
         self.assertEqual(loaded["plan"]["notes"], created["notes"])
+        holder = self.acquire_batch("a", owner="synthetic_current_holder")["write_token"]
+        refused = self.denied(self.call("a", "/begin_write_batch", {
+            "owner": "synthetic_abandoned_waiter"}, write_token=""))
+        self.assertEqual(refused["code"], "write_batch_busy")
+        self.ok(self.call("a", "/end_write_batch", {"write_token": holder}))
+        self.tokens["a"] = ""
+        queued = self.call("a", "/get_write_batch_status")
+        self.assertEqual(queued["state"], "idle")
+        self.assertEqual(queued["waiting_owners"], ["synthetic_abandoned_waiter"])
+        # The bridge must take its own lease, not take over the abandoned turn.
         applied = self.plan_probe("apply", plan_id=created["plan_id"])
         self.assertTrue(applied["success"], applied)
         self.assertEqual(applied["code"], "completed", applied)
+        self.assertFalse(self.call("a", "/get_write_batch_status")["waiting_owners"])
         reread = self.plan_probe("get", plan_id=created["plan_id"])
         self.assertEqual(reread["journal"]["state"], "completed", reread)
         status = self.ok(self.call("a", "/get_program_version_control_status", path="/Delta"))

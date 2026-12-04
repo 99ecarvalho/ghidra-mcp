@@ -170,6 +170,7 @@ public class WriteBatchManagerTest extends TestCase {
         code("write_batch_busy", manager.begin("waiting actor", 300, false));
         assertEquals(Boolean.FALSE, manager.status().get("yield_requested"));
         advance(50);
+        code("write_batch_busy", manager.begin("waiting actor", 300, false));
         Map<String, Object> status = manager.status();
         assertEquals(Boolean.TRUE, status.get("yield_requested"));
         assertEquals(List.of("waiting actor"), status.get("waiting_owners"));
@@ -189,23 +190,22 @@ public class WriteBatchManagerTest extends TestCase {
         WriteBatchManager manager = manager();
         String token = acquire(manager, 300);
         code("write_batch_busy", manager.begin("abandoned", 300, false));
-        advance(250);
-        try (WriteBatchManager.Ticket ticket = manager.admit(token, "/rename_function")) {
-            ticket.complete();
-        }
-        advance(50);
-        assertEquals(List.of(), manager.status().get("waiting_owners"));
         assertEquals(Boolean.TRUE, manager.end(token).get("success"));
-        assertEquals(Boolean.TRUE, manager.begin("agent A", 300, false).get("success"));
+        assertEquals("idle", manager.status().get("state"));
+        advance(4);
+        code("write_batch_waiting_turn", manager.begin("successor", 300, false));
+        advance(1);
+        assertEquals(List.of("successor"), manager.status().get("waiting_owners"));
+        assertEquals(Boolean.TRUE, manager.begin("successor", 300, false).get("success"));
     }
 
     public void testWaitingActorsRetainOrderWhileRefreshingTheirLiveness() {
         WriteBatchManager manager = manager();
         String token = acquire(manager, 300);
         code("write_batch_busy", manager.begin("first waiter", 300, false));
-        advance(100);
+        advance(2);
         code("write_batch_busy", manager.begin("second waiter", 300, false));
-        advance(100);
+        advance(2);
         code("write_batch_busy", manager.begin("first waiter", 300, false));
         assertEquals(List.of("first waiter", "second waiter"), manager.status().get("waiting_owners"));
         assertEquals(Boolean.TRUE, manager.end(token).get("success"));
