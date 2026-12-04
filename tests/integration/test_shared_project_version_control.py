@@ -1,0 +1,398 @@
+"""Opt-in shared-server regression using only synthetic programs and disposable identities.
+
+Build test classes, then run this file with GHIDRA_HOME and
+GHIDRA_SHARED_TEST_CLASSPATH (test-classes, classes and the SDK runtime jars).
+Set GHIDRA_SHARED_TEST_BRIDGE_DEPS to isolated MCP dependencies when the host Python lacks them.
+Before unshare, export GHIDRA_SHARED_TEST_HOST_NETNS=$(stat -Lc %i /proc/self/ns/net).
+Linux: unshare -Urn sh -c 'ip link set lo up; python3 tests/integration/test_shared_project_version_control.py'
+The runner refuses the host network namespace. TKE_SCRATCH optionally selects the temporary parent.
+No existing server, client project, firmware or installed MCP extension is used.
+"""
+
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+@unittest.skipUnless(os.environ.get("GHIDRA_SHARED_TEST_CLASSPATH"), "opt-in SDK integration fixture")
+class TestSharedProjectVersionControl(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        host_namespace = os.environ.get("GHIDRA_SHARED_TEST_HOST_NETNS")
+        if not host_namespace or str(os.stat("/proc/self/ns/net").st_ino) == host_namespace:
+            raise RuntimeError("Record the host network namespace before unshare; never test on the host network")
+        cls.processes = {}
+        cls.tokens = {}
+        cls.logs = []
+        cls.temporary = tempfile.TemporaryDirectory(prefix="ghidra-mcp-shared-", dir=os.environ.get("TKE_SCRATCH"))
+        cls.root = Path(cls.temporary.name)
+        cls.addClassCleanup(cls.cleanup)
+        cls.passwords = {role: secrets.token_hex(24) for role in ("admin", "a", "b", "reader")}
+        password_file = cls.root / "passwords.json"
+        password_file.write_text(json.dumps(cls.passwords))
+        password_file.chmod(0o600)
+        cls.cp = os.environ["GHIDRA_SHARED_TEST_CLASSPATH"]
+        cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        cls.run_java("users", "com.xebyte.fixtures.SharedProjectFixture", str(cls.root), "users")
+        cls.start("server", "ghidra.server.remote.GhidraServer", "-a0", "-u", "-e0", "-ip", "127.0.0.1",
+                  "-i", "127.0.0.1", "-p18100", str(cls.root / "repositories"))
+        cls.wait_for(lambda: all("fixture_" + r in (cls.root / "repositories/users").read_text()
+                                for r in cls.passwords), "synthetic server accounts")
+        cls.run_java("bootstrap", "com.xebyte.fixtures.SharedProjectFixture", str(cls.root), "bootstrap")
+        for role in ("a", "b", "reader"):
+            cls.start_client(role)
+
+    @classmethod
+    def java_command(cls, role, main, *args):
+        config = cls.root / ("config-" + role)
+        cache = cls.root / ("cache-" + role)
+        runtime = cls.root / ("runtime-" + role)
+        runtime.mkdir(exist_ok=True, mode=0o700)
+        env = dict(os.environ)
+        env.update(XDG_CONFIG_HOME=str(config), XDG_CACHE_HOME=str(cache), XDG_RUNTIME_DIR=str(runtime))
+        env["GHIDRA_MCP_CHECKPOINT_DIR"] = str(cls.root / ("checkpoints-" + role))
+        # Do not inherit production MCP authentication, script or project-root settings.
+        for name in ("GHIDRA_MCP_AUTH_TOKEN", "GHIDRA_MCP_PROJECT_FOLDER", "GHIDRA_MCP_FILE_ROOT",
+                     "GHIDRA_MCP_ALLOW_SCRIPTS", "GHIDRA_MCP_SOCKET_DIR"):
+            env.pop(name, None)
+        if role in cls.passwords:
+            env.update(GHIDRA_SERVER_HOST="127.0.0.1", GHIDRA_SERVER_PORT="18100",
+                       GHIDRA_SERVER_USER="fixture_" + role, GHIDRA_SERVER_PASSWORD=cls.passwords[role])
+        return ["java", "-Xmx512m", "-Djava.awt.headless=true", "-Duser.home=" + str(cls.root / ("home-" + role)),
+                "-Dghidra.home=" + os.environ["GHIDRA_HOME"], "-cp", cls.cp, main, *args], env
+
+    @classmethod
+    def run_java(cls, role, main, *args):
+        command, env = cls.java_command(role, main, *args)
+        result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=20)
+        if result.returncode:
+            raise AssertionError(result.stdout)
+
+    @classmethod
+    def start(cls, role, main, *args):
+        command, env = cls.java_command(role, main, *args)
+        log = (cls.root / (role + ".log")).open("w+")
+        cls.logs.append(log)
+        cls.processes[role] = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+
+    @classmethod
+    def start_client(cls, role, acquire=True):
+        port = {"a": 18201, "b": 18202, "reader": 18203}[role]
+        cls.start(role, "com.xebyte.headless.GhidraMCPHeadlessServer", "--port", str(port), "--bind", "127.0.0.1",
+                  "--project", str(cls.root / "clients" / role / "client.gpr"))
+        cls.wait_for(lambda: cls.call(role, "/health").get("status") == "healthy", role + " MCP health")
+        info = cls.call(role, "/get_project_info")
+        if not info.get("project_server_bound"):
+            raise AssertionError(info)
+        if acquire:
+            cls.acquire_batch(role)
+
+    @classmethod
+    def acquire_batch(cls, role, owner=None, ttl=300, recover=False):
+        result = cls.call(role, "/begin_write_batch", {
+            "owner": owner or "fixture_actor_" + role, "ttl_seconds": ttl, "recover": recover
+        }, write_token="")
+        if not result.get("success") or not result.get("write_token"):
+            raise AssertionError(result)
+        cls.tokens[role] = result["write_token"]
+        return result
+
+    @classmethod
+    def wait_for(cls, predicate, label):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                if predicate():
+                    return
+            except (OSError, urllib.error.URLError):
+                pass
+            failed = [role for role, process in cls.processes.items() if process.poll() is not None]
+            if failed:
+                raise AssertionError("Fixture process failed: " + str(failed) + "\n" + cls.log_text())
+            time.sleep(0.05)
+        raise AssertionError("Timed out: " + label + "\n" + cls.log_text())
+
+    @classmethod
+    def call(cls, role, endpoint, body=None, write_token=None, **query):
+        port = {"a": 18201, "b": 18202, "reader": 18203}[role]
+        url = "http://127.0.0.1:" + str(port) + endpoint
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Content-Type": "application/json"}
+        token = cls.tokens.get(role) if write_token is None else write_token
+        if token:
+            headers["X-Ghidra-Write-Token"] = token
+        request = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            response = cls.opener.open(request, timeout=15)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            text = response.read().decode()
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return {"text": text}
+
+    @classmethod
+    def log_text(cls):
+        return "\n".join(p.read_text() for p in cls.root.glob("*.log"))
+
+    @classmethod
+    def cleanup(cls):
+        for process in cls.processes.values():
+            if process.poll() is None:
+                process.terminate()
+        for process in cls.processes.values():
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        for log in cls.logs:
+            log.close()
+        cls.temporary.cleanup()
+
+    def ok(self, result):
+        self.assertTrue(result.get("success"), result)
+        self.assertNotIn("error", result)
+        return result
+
+    def denied(self, result):
+        self.assertFalse(result.get("success", False), result)
+        self.assertIn("error", result)
+        self.assertNotEqual(result.get("status"), "checked_out", result)
+        return result
+
+    def load(self, role, path="/Alpha"):
+        return self.ok(self.call(role, "/load_program_from_project", {"path": path}))
+
+    def checkout(self, role, path="/Alpha", repo="mcp_fixture"):
+        return self.call(role, "/server/version_control/checkout", {"repo": repo, "path": path})
+
+    def name(self, role, program="Alpha"):
+        return json.dumps(self.call(role, "/get_function_by_address", address="1000", program=program))
+
+    def rename(self, role, name):
+        result = self.call(role, "/rename_function_by_address",
+                           {"function_address": "1000", "new_name": name}, program="Alpha")
+        self.assertNotIn("error", result, result)
+        self.assertIn(name, self.name(role))
+
+    def verify_real_bridge(self):
+        env = dict(os.environ)
+        env.pop("GHIDRA_MCP_AUTH_TOKEN", None)
+        env.pop("PYTHONOPTIMIZE", None)
+        env["PYTHONPATH"] = os.environ.get("GHIDRA_SHARED_TEST_BRIDGE_DEPS", "")
+        probe = Path(__file__).with_name("shared_bridge_probe.py")
+        result = subprocess.run([sys.executable, str(probe)], env=env, text=True,
+                                input=json.dumps({"url": "http://127.0.0.1:18201", "token": self.tokens["a"]}),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("GetBridgeValue", self.name("a", "Gamma"))
+
+    def plan_probe(self, mode, **arguments):
+        env = dict(os.environ)
+        env.pop("GHIDRA_MCP_AUTH_TOKEN", None)
+        env.pop("PYTHONOPTIMIZE", None)
+        env["PYTHONPATH"] = os.environ.get("GHIDRA_SHARED_TEST_BRIDGE_DEPS", "")
+        env["GHIDRA_MCP_WRITE_PLAN_DB"] = str(self.root / "bridge-state" / "write-plans.sqlite3")
+        probe = Path(__file__).with_name("write_plan_probe.py")
+        result = subprocess.run([sys.executable, str(probe)], env=env, text=True,
+                                input=json.dumps({"url": "http://127.0.0.1:18201", "mode": mode, **arguments}),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def verify_durable_write_plans(self):
+        self.load("a", "/Delta")  # Prepare a read snapshot without taking a native checkout.
+        self.ok(self.call("a", "/end_write_batch", {"write_token": self.tokens["a"]}))
+        self.tokens["a"] = ""
+        created = self.plan_probe("create")
+        # Each probe is a new bridge process: proposals must survive the research task exiting.
+        loaded = self.plan_probe("get", plan_id=created["plan_id"])
+        self.assertEqual(loaded["plan"]["notes"], created["notes"])
+        applied = self.plan_probe("apply", plan_id=created["plan_id"])
+        self.assertTrue(applied["success"], applied)
+        self.assertEqual(applied["code"], "completed", applied)
+        reread = self.plan_probe("get", plan_id=created["plan_id"])
+        self.assertEqual(reread["journal"]["state"], "completed", reread)
+        status = self.ok(self.call("a", "/get_program_version_control_status", path="/Delta"))
+        self.assertEqual(status["server_version"], created["base_version"] + 1, status)
+        self.assertFalse(status["checked_out"], status)
+        self.assertEqual(self.call("a", "/get_write_batch_status")["state"], "idle")
+        self.load("b", "/Delta")
+        self.assertIn("GetPlannedValue", self.name("b", "Delta"))
+
+        stale = self.plan_probe("apply", plan_id=created["stale_plan_id"])
+        self.assertFalse(stale["success"], stale)
+        self.assertEqual(stale["code"], "needs_review", stale)
+        unchanged = self.ok(self.call("a", "/get_program_version_control_status", path="/Delta"))
+        self.assertEqual(unchanged["server_version"], status["server_version"], unchanged)
+        self.assertFalse(unchanged["checked_out"], unchanged)
+        self.assertIn("GetPlannedValue", self.name("b", "Delta"))
+        self.acquire_batch("a")
+
+    def verify_write_batch_fencing(self):
+        original = self.tokens["a"]
+        self.denied(self.call("a", "/begin_write_batch", {"owner": "short_actor"}))
+        self.denied(self.call("a", "/load_program_from_project", {"path": "/Gamma"}, write_token=""))
+        self.denied(self.call("a", "/load_program_from_project", {"path": "/Gamma"}, write_token="wrong-token"))
+        self.load("a", "/Gamma")
+        self.denied(self.call("a", "/rename_function_by_address", {
+            "function_address": "9999", "new_name": "GetInvalidValue"
+        }, program="Gamma"))
+        self.ok(self.checkout("a", "/Gamma"))  # A failed operation must release its admission ticket.
+        self.verify_real_bridge()
+        self.ok(self.call("a", "/end_write_batch", {"write_token": original}))
+        self.denied(self.call("a", "/begin_write_batch", {"owner": "short_actor"}))
+        short = self.acquire_batch("a", owner="short_actor", ttl=2, recover=True)["write_token"]
+        renamed = self.call("a", "/rename_function_by_address", {
+            "function_address": "1000", "new_name": "GetAbandonedValue"
+        }, program="Gamma")
+        self.assertNotIn("error", renamed)
+        self.assertIn("GetAbandonedValue", self.name("a", "Gamma"))
+        self.ok(self.call("a", "/renew_write_batch", {"write_token": short, "ttl_seconds": 4}))
+        time.sleep(2.1)
+        status = self.ok(self.call("a", "/get_write_batch_status", write_token=""))
+        self.assertEqual(status["state"], "active")  # Renewal follows completed work, not wall-clock age.
+        self.assertNotIn(short, json.dumps(status))
+        self.call("a", "/renew_write_batch", {"write_token": short, "ttl_seconds": 4})
+        self.denied(self.call("a", "/save_program", write_token="", program="Gamma"))
+        self.denied(self.call("a", "/save_all_programs", write_token="wrong-token"))
+        self.denied(self.call("a", "/switch_program", write_token="", name="Gamma"))
+        self.denied(self.call("a", "/open_program", write_token="", name="Gamma"))
+        time.sleep(2.1)
+        self.denied(self.call("a", "/save_program", write_token=short, program="Gamma"))
+        self.denied(self.call("a", "/renew_write_batch", {"write_token": short, "ttl_seconds": 120}))
+        pending = self.denied(self.call("a", "/begin_write_batch", {"owner": "successor"}, write_token=""))
+        self.assertIn("/Gamma", json.dumps(pending))
+        replacement = self.acquire_batch("a", owner="successor", recover=True)["write_token"]
+        self.assertNotEqual(short, replacement)
+        self.denied(self.call("a", "/end_write_batch", {"write_token": short}, write_token=short))
+        self.denied(self.call("a", "/rename_function_by_address", {
+            "function_address": "1000", "new_name": "GetStaleValue"
+        }, program="Gamma", write_token=short))
+        self.assertIn("GetAbandonedValue", self.name("a", "Gamma"))
+        self.load("b", "/Gamma")
+        self.assertIn("GetInitialValue", self.name("b", "Gamma"))  # Expiry never publishes.
+        self.denied(self.checkout("b", "/Gamma"))  # Or drops the native Ghidra checkout.
+        self.call("a", "/save_program", program="Gamma")
+        self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Gamma", "keep": False}))
+        self.ok(self.call("a", "/end_write_batch", {"write_token": replacement}))
+        idle = self.acquire_batch("a", owner="forgotten_idle_actor", ttl=1)["write_token"]
+        time.sleep(1.1)
+        self.acquire_batch("a", owner="next_actor")  # No pending work: no manual unlock needed.
+        self.denied(self.call("a", "/end_write_batch", {"write_token": idle}, write_token=idle))
+
+    def test_two_clients_publish_refresh_undo_and_recover(self):
+        self.verify_durable_write_plans()
+        self.verify_write_batch_fencing()
+        self.load("a")
+        self.load("b")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            reads = list(pool.map(self.name, ("a", "b")))
+            decompilations = list(pool.map(
+                lambda role: self.call(role, "/decompile_function", address="1000", program="Alpha"),
+                ("a", "b")))
+        for value in reads:
+            self.assertIn("GetInitialValue", value)
+        for value in decompilations:
+            self.assertIn("GetInitialValue", json.dumps(value))
+        self.denied(self.checkout("a", repo="wrong_repository"))
+        self.denied(self.checkout("a", path="/missing"))
+        self.denied(self.checkout("reader"))
+        self.ok(self.checkout("a"))
+        self.denied(self.checkout("b"))
+        self.ok(self.checkout("b", "/Beta"))
+        status = self.ok(self.call("b", "/get_program_version_control_status", path="/Alpha"))
+        self.assertIn("fixture_a", json.dumps(status))
+        self.ok(self.call("b", "/server/version_control/undo_checkout", {"repo": "mcp_fixture", "path": "/Beta"}))
+        self.load("a")  # Checkout and repeated load must not leak/duplicate consumers.
+        self.rename("a", "GetPublishedValue")
+        self.denied(self.call("a", "/update_program", {"path": "/Alpha"}))
+        published = self.ok(self.call("a", "/checkin_program", {"path": "/Alpha", "comment": "Publish synthetic edit"}))
+        self.assertTrue(published["version_bumped"], published)
+        self.assertFalse(published["checked_out"], published)
+        self.assertIn("GetInitialValue", self.name("b"))
+        self.ok(self.call("b", "/update_program", {"path": "/Alpha"}))
+        self.assertIn("GetPublishedValue", self.name("b"))
+        self.assertIn("GetPublishedValue", json.dumps(
+            self.call("b", "/decompile_function", address="1000", program="Alpha")))
+        self.ok(self.call("b", "/update_program", {"path": "/Alpha"}))
+
+        # Saved checkout edits cannot be overwritten by update; undo keeps a private copy by default.
+        self.ok(self.checkout("a"))
+        self.load("a")
+        self.rename("a", "GetPrivateValue")
+        self.denied(self.call("a", "/update_program", {"path": "/Alpha"}))
+        undone = self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Alpha"}))
+        self.assertTrue(undone["keep_copy"], undone)
+        self.assertTrue(undone["keep_path"], undone)
+        # Keep copies retain the embedded program name; never replace an unrelated open file.
+        self.denied(self.call("a", "/load_program_from_project", {"path": undone["keep_path"]}))
+        self.assertIn("GetPublishedValue", self.name("a"))
+        self.call("a", "/close_program", {"name": "Alpha"})
+        kept = self.load("a", undone["keep_path"])
+        self.assertIn("GetPrivateValue", self.name("a", kept["program"]))
+        self.call("a", "/close_program", {"name": kept["program"]})
+        self.load("a")
+        self.assertIn("GetPublishedValue", self.name("a"))
+        self.ok(self.checkout("b"))
+        self.ok(self.call("b", "/server/version_control/undo_checkout", {"path": "/Alpha", "keep": False}))
+
+        # Publishing while keeping checkout must retain the owner's exclusive lock.
+        self.ok(self.checkout("a"))
+        self.load("a")
+        self.rename("a", "GetRetainedValue")
+        retained = self.ok(self.call("a", "/checkin_program", {
+            "path": "/Alpha", "comment": "Retain synthetic checkout", "keep_checked_out": True}))
+        self.assertTrue(retained["version_bumped"], retained)
+        self.assertTrue(retained["checked_out"], retained)
+        self.denied(self.checkout("b"))
+        self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Alpha", "keep": False}))
+
+        # Automatic checkpoint before acknowledgement must preserve this edit across a crash.
+        self.ok(self.checkout("a"))
+        self.load("a")
+        self.rename("a", "GetRecoveredValue")
+        self.processes["a"].kill()
+        self.processes["a"].wait()
+        self.denied(self.checkout("b"))
+        previous_token = self.tokens["a"]
+        self.start_client("a", acquire=False)
+        self.denied(self.call("a", "/load_program_from_project", {"path": "/Alpha"}, write_token=previous_token))
+        pending = self.denied(self.call("a", "/begin_write_batch", {"owner": "after_restart"}, write_token=""))
+        self.assertIn("/Alpha", json.dumps(pending))
+        self.acquire_batch("a", owner="after_restart", recover=True)
+        self.load("a")
+        self.assertIn("GetRecoveredValue", self.name("a"))
+        recovered = self.ok(self.call("a", "/server/version_control/checkin",
+                                      {"repo": "mcp_fixture", "path": "/Alpha", "comment": "Recovered saved edit"}))
+        self.assertTrue(recovered["version_bumped"], recovered)
+        self.assertFalse(recovered["checked_out"], recovered)
+        self.ok(self.call("b", "/update_program", {"path": "/Alpha"}))
+        self.assertIn("GetRecoveredValue", self.name("b"))
+        self.ok(self.checkout("b"))
+        self.ok(self.call("b", "/server/version_control/undo_checkout", {"path": "/Alpha", "keep": False}))
+        self.denied(self.call("a", "/update_program", {"path": "/missing"}))
+        self.ok(self.call("b", "/close_project", {}))
+        local = str(self.root / "clients/local/client.gpr")
+        self.ok(self.call("b", "/open_project", {"path": local}))
+        self.denied(self.checkout("b"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

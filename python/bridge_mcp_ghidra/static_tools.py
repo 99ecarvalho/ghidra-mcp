@@ -9,9 +9,64 @@ from . import dispatch
 from . import registry
 from . import state
 from . import transport
+from . import write_context
+from . import write_plans
 from .config import DEFAULT_TCP_URL, STATIC_TOOL_NAMES, logger
 from .server import Context, mcp
 from .validation import validate_server_url
+
+
+def _plan_result(call, *args) -> str:
+    try:
+        return json.dumps(call(*args))
+    except Exception as exc:
+        return json.dumps({"success": False, "error": write_context.safe_error(exc)})
+
+
+@mcp.tool()
+def save_write_plan(plan: dict) -> str:
+    """Durably save research, evidence and coherent annotation groups without a lease.
+
+    Supply owner, exact program_path, authoritative file_id, analyzed base_version,
+    notes/evidence and batches [{id,operations:[{id,endpoint,arguments}]}].
+    Updates require plan_id and expected_revision. No backend calls are made.
+    """
+    return _plan_result(write_plans.save_write_plan, plan)
+
+
+@mcp.tool()
+def get_write_plan(plan_id: str) -> str:
+    """Read a durable proposal and its execution journal without a lease/backend."""
+    return _plan_result(write_plans.get_write_plan, plan_id)
+
+
+@mcp.tool()
+async def apply_write_plan(plan_id: str, recover: bool = False) -> str:
+    """Apply finite coherent groups, checkpoint each write, check in and release.
+
+    Cancellation/yield stops at group boundaries. Uncertain writes never replay.
+    recover=true explicitly continues reviewed, identified retained native work.
+    """
+    try:
+        return json.dumps(await write_plans.apply_write_plan(plan_id, recover))
+    except Exception as exc:
+        return json.dumps({"success": False, "error": write_context.safe_error(exc)})
+
+
+@mcp.tool()
+def resolve_write_plan_step(
+    plan_id: str, batch_id: str, step_id: str, disposition: str,
+    evidence: dict, expected_revision: int,
+) -> str:
+    """Resolve uncertain native state only with explicit reviewed evidence.
+
+    Steps: applied/not_applied. $checkout: acquired/not_acquired.
+    $commit: committed/not_committed. $lease: released after an uncertain release.
+    Evidence requires review and checkpoint_id; acquired needs checkout_id,
+    committed needs version. No backend mutation.
+    """
+    return _plan_result(write_plans.resolve_write_plan_step, plan_id, batch_id,
+                        step_id, disposition, evidence, expected_revision)
 
 
 @mcp.tool()
@@ -125,9 +180,7 @@ async def connect_instance(project: str, ctx: Context | None = None) -> str:
             # the connection there instead of failing the UDS handshake.
             matched_tcp_url = match.get("url")
         elif match:
-            state._active_socket = match["socket"]
-            state._active_tcp = None
-            state._transport_mode = "uds"
+            transport.select_backend("uds", match["socket"])
             state._connected_project = match.get("project")
 
             try:
@@ -204,9 +257,7 @@ async def connect_instance(project: str, ctx: Context | None = None) -> str:
             }
         )
     try:
-        state._active_tcp = tcp_url
-        state._active_socket = None
-        state._transport_mode = "tcp"
+        transport.select_backend("tcp", tcp_url)
         state._connected_project = match.get("project") if match else None
         count = registry._fetch_and_register_schema()
         total = len(state._full_schema)
@@ -228,8 +279,7 @@ async def connect_instance(project: str, ctx: Context | None = None) -> str:
             }
         )
     except Exception as e:
-        state._transport_mode = "none"
-        state._active_tcp = None
+        transport.select_backend("none")
         available = [inst.get("project", "unknown") for inst in instances]
         return json.dumps(
             {
@@ -476,6 +526,7 @@ async def import_file(
     compiler_spec: str | None = None,
     auto_analyze: bool = True,
     ctx: Context | None = None,
+    write_token: str | None = None,
 ) -> str:
     """
     Import a binary file from disk into the current Ghidra project.
@@ -493,6 +544,7 @@ async def import_file(
         language: Language ID for raw binaries (e.g. "ARM:LE:32:Cortex", "x86:LE:64:default")
         compiler_spec: Compiler spec ID (e.g. "default", "gcc"). Uses language default if omitted.
         auto_analyze: Start auto-analysis after import (default: true)
+        write_token: Explicit write-batch capability for a lease-capable headless backend.
     """
     payload: dict = {
         "file_path": file_path,
@@ -504,7 +556,8 @@ async def import_file(
     if compiler_spec:
         payload["compiler_spec"] = compiler_spec
 
-    result = dispatch.dispatch_post("/import_file", payload)
+    with write_context.use_token(write_token):
+        result = dispatch.dispatch_post("/import_file", payload)
 
     # Parse result to check if analysis was started
     try:
@@ -550,8 +603,7 @@ def _auto_connect():
     if len(instances) == 1:
         inst = instances[0]
         if transport.uds_supported():
-            state._active_socket = inst["socket"]
-            state._transport_mode = "uds"
+            transport.select_backend("uds", inst["socket"])
             state._connected_project = inst.get("project")
             logger.info(f"Auto-connecting via UDS to {state._connected_project or 'unknown'}")
             try:
@@ -562,13 +614,11 @@ def _auto_connect():
                 return
             except Exception as e:
                 logger.warning(f"UDS auto-connect schema fetch failed: {e}")
-                state._active_socket = None
-                state._transport_mode = "none"
+                transport.select_backend("none")
         elif inst.get("url") and validate_server_url(inst["url"]):
             # Windows CPython can't dial the discovered socket; discovery
             # enriched it with the instance's TCP url — connect there.
-            state._active_tcp = inst["url"]
-            state._transport_mode = "tcp"
+            transport.select_backend("tcp", inst["url"])
             state._connected_project = inst.get("project")
             logger.info(
                 f"Auto-connecting via TCP ({inst['url']}) to "
@@ -582,8 +632,7 @@ def _auto_connect():
                 return
             except Exception as e:
                 logger.warning(f"TCP auto-connect schema fetch failed: {e}")
-                state._active_tcp = None
-                state._transport_mode = "none"
+                transport.select_backend("none")
     elif len(instances) > 1:
         names = ", ".join(
             i.get("project") or i.get("socket") or "?" for i in instances
@@ -605,13 +654,11 @@ def _auto_connect():
         logger.warning(f"Refusing to auto-connect to non-local URL: {tcp_url}")
         return
     try:
-        state._active_tcp = tcp_url
-        state._transport_mode = "tcp"
+        transport.select_backend("tcp", tcp_url)
         count = registry._fetch_and_register_schema()
         logger.info(f"Auto-connected via TCP to {tcp_url}, registered {count} tools")
     except Exception:
-        state._active_tcp = None
-        state._transport_mode = "none"
+        transport.select_backend("none")
         if not instances:
             logger.info(
                 "No Ghidra instances found. Tools will be registered on connect_instance()."

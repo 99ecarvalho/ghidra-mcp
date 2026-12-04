@@ -1,7 +1,7 @@
 {
   "version": "6.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 272,
+  "total_endpoints": 279,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -406,6 +406,17 @@
       "description": "Report of source file strings and their FUN_* functions"
     },
     {
+      "path": "/begin_write_batch",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "owner",
+        "ttl_seconds",
+        "recover"
+      ],
+      "description": "Acquire this MCP process's write lease. owner is a diagnostic label, not an identity. Use recover=true to explicitly adopt pending local work without changing it. Send the returned secret write_token in X-Ghidra-Write-Token on mutations."
+    },
+    {
       "path": "/bulk_fuzzy_match",
       "method": "GET",
       "category": "documentation",
@@ -445,7 +456,14 @@
         "comment",
         "keep_checked_out"
       ],
-      "description": "Check an open program back in to the shared Ghidra Server as a new version"
+      "description": "Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state"
+    },
+    {
+      "path": "/checkpoint_write_batch",
+      "method": "POST",
+      "category": "headless",
+      "params": [],
+      "description": "Durably save changed, safely-owned programs without checking in. Dirty read-only or transient programs are preserved as private GZF snapshots. Busy native work is deferred, not reported as durable; inspect success, deferred and per-program checkpoint IDs."
     },
     {
       "path": "/clear_flow_and_repair",
@@ -1064,6 +1082,15 @@
       "description": "Brute-force API hash resolution. Emulates a hash function with each candidate API name and returns the one that produces the target hash. Ideal for resolving ROR13, CRC32, djb2, FNV, and custom hash algorithms."
     },
     {
+      "path": "/end_write_batch",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "write_token"
+      ],
+      "description": "Release only the local write lease and report pending work. Does not save, check in, undo or terminate native checkouts. Refuses while a mutation is active."
+    },
+    {
       "path": "/exit_ghidra",
       "method": "POST",
       "category": "program",
@@ -1525,6 +1552,15 @@
       "description": "Read all options in a program option group with types, current values, defaults, and descriptions. Use list_option_groups to discover group names."
     },
     {
+      "path": "/get_program_version_control_status",
+      "method": "GET",
+      "category": "headless",
+      "params": [
+        "path"
+      ],
+      "description": "Read local and latest server versions, local checkout state, and actual server checkout owners without modifying or refreshing the program"
+    },
+    {
       "path": "/get_project_info",
       "method": "GET",
       "category": "headless",
@@ -1578,6 +1614,13 @@
       "category": "utility",
       "params": [],
       "description": "Get plugin version"
+    },
+    {
+      "path": "/get_write_batch_status",
+      "method": "GET",
+      "category": "headless",
+      "params": [],
+      "description": "Inspect the write lease, active operation and pending local work without exposing the secret token. A hung active operation requires operator restart and explicit recovery."
     },
     {
       "path": "/get_xrefs_from",
@@ -2033,17 +2076,6 @@
       "description": "Move data type to category"
     },
     {
-      "path": "/rename_data_type",
-      "method": "POST",
-      "category": "datatype",
-      "params": [
-        "old_name",
-        "new_name",
-        "program"
-      ],
-      "description": "Rename a data type (struct, union, enum, typedef) in place, preserving existing applications of it"
-    },
-    {
       "path": "/move_file",
       "method": "POST",
       "category": "project",
@@ -2204,6 +2236,17 @@
       "description": "Rename data symbol"
     },
     {
+      "path": "/rename_data_type",
+      "method": "POST",
+      "category": "datatype",
+      "params": [
+        "old_name",
+        "new_name",
+        "program"
+      ],
+      "description": "Rename a data type (struct, union, enum, typedef) in place, preserving existing applications of it"
+    },
+    {
       "path": "/rename_external_location",
       "method": "POST",
       "category": "rename",
@@ -2297,6 +2340,16 @@
         "program"
       ],
       "description": "Batch rename variables"
+    },
+    {
+      "path": "/renew_write_batch",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "write_token",
+        "ttl_seconds"
+      ],
+      "description": "Adjust the inactivity allowance for 1..300 seconds from real protected progress. Idle renewals do not extend ownership; expired tokens cannot be renewed."
     },
     {
       "path": "/resize_struct",
@@ -2617,7 +2670,7 @@
         "comment",
         "keepCheckedOut"
       ],
-      "description": "Check in a version-controlled file"
+      "description": "Check in a version-controlled file; in headless mode uses the current server-bound project's exact path and any supplied repo must match"
     },
     {
       "path": "/server/version_control/checkout",
@@ -2627,7 +2680,7 @@
         "repo",
         "path"
       ],
-      "description": "Check out a version-controlled file"
+      "description": "Check out a version-controlled file; headless mode takes an exclusive local DomainFile checkout in the current server-bound project, and any supplied repo must match"
     },
     {
       "path": "/server/version_control/undo_checkout",
@@ -2635,9 +2688,10 @@
       "category": "server",
       "params": [
         "repo",
-        "path"
+        "path",
+        "keep"
       ],
-      "description": "Undo a file checkout"
+      "description": "Undo a file checkout; keep defaults to true to preserve saved local work, false intentionally discards it. Headless mode refuses unsaved live edits and requires any supplied repo to match the current server-bound project"
     },
     {
       "path": "/server/version_history",
@@ -2904,6 +2958,15 @@
       "category": "utility",
       "params": [],
       "description": "List all running Ghidra tool windows"
+    },
+    {
+      "path": "/update_program",
+      "method": "POST",
+      "category": "headless",
+      "params": [
+        "path"
+      ],
+      "description": "Refresh an exact program path to the latest server version in the current server-bound project, reloading clean open readers; refuses checkouts and dirty local work"
     },
     {
       "path": "/validate_data_type",

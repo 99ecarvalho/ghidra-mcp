@@ -1053,7 +1053,8 @@ class TestBuildToolFunction(unittest.TestCase):
         schema = {"type": "object", "properties": {}}
         fn = _build_tool_function("/test", "GET", schema)
         sig = inspect.signature(fn)
-        self.assertEqual(len(sig.parameters), 0)
+        self.assertEqual(list(sig.parameters), ["write_token"])
+        self.assertIsNone(sig.parameters["write_token"].default)
 
     def test_post_query_params_are_not_sent_in_body(self):
         from bridge_mcp_ghidra import _build_tool_function

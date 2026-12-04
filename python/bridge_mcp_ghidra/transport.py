@@ -12,12 +12,17 @@ from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
 from . import state
+from . import write_context
 from .config import AUTH_TOKEN, logger
 
 
 def _auth_headers() -> dict[str, str]:
-    """Authorization header for the Ghidra server, when ``AUTH_TOKEN`` is set."""
-    return {"Authorization": f"Bearer {AUTH_TOKEN}"} if AUTH_TOKEN else {}
+    """Request-local authorization and optional write-capability headers."""
+    headers = {"Authorization": f"Bearer {AUTH_TOKEN}"} if AUTH_TOKEN else {}
+    token = write_context.current_token()
+    if token is not None:
+        headers["X-Ghidra-Write-Token"] = token
+    return headers
 
 
 # ==========================================================================
@@ -248,6 +253,22 @@ def tcp_request(
 # Unified request function
 # ==========================================================================
 
+# Capability metadata belongs to the backend whose schema was actually read,
+# not whichever instance happens to be selected next. No lease token is cached.
+_schema_target: tuple[str, str | None] | None = None
+_write_batches_supported = False
+
+
+def select_backend(mode: str, target: str | None = None) -> None:
+    """Select a backend atomically; even same-address selections need a new schema."""
+    global _schema_target, _write_batches_supported
+    with state._ghidra_lock:
+        _schema_target = None
+        _write_batches_supported = False
+        state._active_socket = target if mode == "uds" else None
+        state._active_tcp = target if mode == "tcp" else None
+        state._transport_mode = mode
+
 
 def do_request(
     method: str,
@@ -261,16 +282,35 @@ def do_request(
     All requests are serialized via _ghidra_lock to prevent concurrent
     responses from corrupting JSON-RPC framing on stdio (GitHub #91).
     """
+    global _schema_target, _write_batches_supported
     with state._ghidra_lock:
-        if state._transport_mode == "uds" and state._active_socket:
-            return uds_request(
-                state._active_socket, method, endpoint, params, json_data, timeout
-            )
-        elif state._transport_mode == "tcp" and state._active_tcp:
-            return tcp_request(
-                state._active_tcp, method, endpoint, params, json_data, timeout
-            )
+        mode = state._transport_mode
+        target = state._active_socket if mode == "uds" else state._active_tcp
+        active_target = (mode, target)
+        if write_context.current_token() is not None and (
+            active_target != _schema_target or not _write_batches_supported
+        ):
+            return json.dumps({
+                "success": False,
+                "error": "The selected backend has no confirmed write-batch capability. Connect to a lease-capable headless backend first.",
+                "code": "write_batch_unsupported",
+            }), 423
+        reading_schema = method == "GET" and endpoint.strip("/") == "mcp/schema"
+        if reading_schema:
+            _schema_target = active_target
+            _write_batches_supported = False
+        if mode == "uds" and target:
+            response = uds_request(target, method, endpoint, params, json_data, timeout)
+        elif mode == "tcp" and target:
+            response = tcp_request(target, method, endpoint, params, json_data, timeout)
         else:
             raise ConnectionError(
                 "No Ghidra instance connected. Use connect_instance() first."
             )
+        if reading_schema and response[1] == 200:
+            raw = json.loads(response[0])
+            _write_batches_supported = any(
+                tool.get("path", "").strip("/") == "begin_write_batch"
+                for tool in raw.get("tools", [])
+            )
+        return response

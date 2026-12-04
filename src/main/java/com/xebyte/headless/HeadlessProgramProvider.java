@@ -23,12 +23,19 @@ import ghidra.app.util.importer.MessageLog;
 import ghidra.app.util.opinion.Loaded;
 import ghidra.app.util.opinion.LoadResults;
 import ghidra.base.project.GhidraProject;
+import ghidra.framework.client.RepositoryAdapter;
+import ghidra.framework.data.CheckinHandler;
+import ghidra.framework.data.DefaultProjectData;
 import ghidra.framework.model.DomainFile;
 import ghidra.framework.model.DomainFolder;
 import ghidra.framework.model.Project;
 import ghidra.framework.model.ProjectData;
 import ghidra.framework.model.ProjectLocator;
 import ghidra.framework.model.ProjectManager;
+import ghidra.framework.remote.RepositoryItem;
+import ghidra.framework.store.ItemCheckoutStatus;
+import ghidra.framework.store.FileSystem;
+import ghidra.framework.store.FolderItem;
 import ghidra.framework.project.DefaultProjectManager;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.lang.CompilerSpec;
@@ -43,6 +50,12 @@ import ghidra.util.task.ConsoleTaskMonitor;
 import ghidra.util.task.TaskMonitor;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.Collection;
+import java.util.IdentityHashMap;
+import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -62,6 +75,14 @@ public class HeadlessProgramProvider implements ProgramProvider {
     private final TaskMonitor monitor;
     private Project project;
     private GhidraProject ghidraProject;  // For headless project management
+    // Modification numbers are meaningful only for the same live DomainObject instance.
+    private final Map<Program, WriteCheckpointStore.Entry> checkpointedPrograms = new WeakHashMap<>();
+    private final Map<Program, WriteCheckpointStore.Entry> unrecordedCheckpoints = new WeakHashMap<>();
+    private final Map<Program, DeferredCheckpoint> deferredCheckpoints = new IdentityHashMap<>();
+    private Thread checkpointWorker;
+    private Map<String, Object> backgroundCheckpointResult;
+    private volatile java.util.function.Supplier<Runnable> nativeWorkCompletionSupplier = () -> null;
+    private final List<DeferredCheckpoint> completedCheckpointScopes = new ArrayList<>();
 
     /**
      * Create a new HeadlessProgramProvider.
@@ -430,29 +451,15 @@ public class HeadlessProgramProvider implements ProgramProvider {
     /**
      * Load a program from a Ghidra project with structured diagnostics.
      *
-     * Discussion #119 surfaced the recurring "checkout succeeded, can't open"
-     * pattern: users connect a headless Docker container to a remote Ghidra
-     * server, run /server/version_control/checkout (which acquires the
-     * server-side lock on the standalone {@link GhidraServerManager}
-     * connection), then call /load_program_from_project and get a flat
-     * "Program not found" error. The usual root cause is one of:
-     *
-     *   1. The locally-open project is a standalone project, not a shared
-     *      project bound to the server. /server/version_control/checkout
-     *      operates on the GhidraServerManager's standalone connection,
-     *      which doesn't sync content to a non-shared local project.
-     *
-     *   2. The path doesn't match the project's folder hierarchy (case,
-     *      leading slash, server folder layout vs container folder layout).
-     *
-     *   3. The project IS shared but the file hasn't been pulled to the
-     *      local cache yet — opening it triggers the server fetch but the
-     *      first call can fail if the server is unreachable.
+     * Opening can fail when the active project is local-only, the exact path
+     * does not match the project's hierarchy, or a shared repository cannot
+     * supply the file. Version-control operations use the active shared
+     * project rather than a separate server connection.
      *
      * This method returns a structured result so the endpoint handler can
      * surface what actually went wrong rather than the legacy bare null.
      */
-    public ProgramLoadResult loadProgramFromProjectDetailed(String projectPath) {
+    public synchronized ProgramLoadResult loadProgramFromProjectDetailed(String projectPath) {
         if (project == null) {
             return ProgramLoadResult.failure(
                 "No project open. Call /open_project first, pointing at the .gpr "
@@ -490,14 +497,37 @@ public class HeadlessProgramProvider implements ProgramProvider {
         }
 
         try {
-            Program program = (Program) domainFile.getDomainObject(this, true, false, monitor);
+            // In particular, a reader reloaded after checkout is already owned
+            // by this provider. Calling getDomainObject again would add another
+            // identical consumer and prevent the later checkin from closing it.
+            Program cached = versionControlProgram(domainFile);
+            if (cached != null) {
+                return ProgramLoadResult.success(cached);
+            }
+            if (openPrograms.containsKey(domainFile.getName())) {
+                return ProgramLoadResult.failure(
+                    "A different project file with this name is already open; close it first.");
+            }
+            Class<?> objectClass = domainFile.getDomainObjectClass();
+            if (objectClass == null || !Program.class.isAssignableFrom(objectClass)) {
+                return ProgramLoadResult.failure("Project path is not a Program: " + projectPath);
+            }
+            Program program = (Program) domainFile.getDomainObject(this, true, true, monitor);
             if (program == null) {
                 String serverHint = describeServerBinding(projectData);
                 return ProgramLoadResult.failure(
                     "domainFile.getDomainObject returned null for: " + projectPath
                     + (serverHint.isEmpty() ? "" : " (" + serverHint + ")"));
             }
-            registerProgram(program);
+            Program prior = openPrograms.putIfAbsent(program.getName(), program);
+            if (prior != null) {
+                // Balance only the consumer acquired above, never the existing
+                // tracked program's consumer or an unrelated same-name reader.
+                program.release(this);
+                return prior == program ? ProgramLoadResult.success(prior)
+                    : ProgramLoadResult.failure(
+                        "Another project file with this name was opened concurrently.");
+            }
             if (currentProgram == null) {
                 currentProgram = program;
             }
@@ -686,128 +716,527 @@ public class HeadlessProgramProvider implements ProgramProvider {
     }
 
     /**
-     * Check a program back in to the shared Ghidra Server, creating a new
-     * server version. This closes the #119 gap: GhidraServerManager.checkinFile
-     * cannot commit (RepositoryAdapter exposes no checkin), so a checkin must
-     * run through DomainFile.checkin() on the open shared project.
-     *
-     * Any pending edits on the open DomainObject are saved into the local
-     * project database, then the object is released BEFORE checkin. Releasing
-     * first matters: checking in while the program is still open forces
-     * keepCheckedOut=true regardless of the handler (Ghidra logs "File
-     * currently open - must keep checked-out"), so keepCheckedOut=false only
-     * actually drops the server checkout once the object is closed.
-     *
-     * @param path            project path of the file (e.g. "/scratch/writetest");
-     *                        null/empty uses the current program's own file
-     * @param comment         checkin comment (also used for the pre-checkin save)
-     * @param keepCheckedOut  keep the file checked out after the new version lands
-     * @return result map with status/version_before/version/version_bumped, or error
+     * Acquire an exclusive checkout in the active project's local store.
+     * A server checkout belonging to another project is never treated as ours.
      */
-    public Map<String, Object> checkinProgram(String path, String comment, boolean keepCheckedOut) {
-        Map<String, Object> out = new LinkedHashMap<>();
-        if (project == null) {
-            out.put("success", false);
-            out.put("error", "No project open. Call /open_project first.");
-            return out;
-        }
-        if (comment == null) {
-            comment = "";
-        }
-
-        ProjectData projectData;
+    public synchronized Map<String, Object> checkoutProgram(String path) {
+        Map<String, Object> out = versionControlResult();
+        VersionControlProgram opened = null;
+        DomainFile file = null;
         try {
-            projectData = project.getProjectData();
+            file = resolveVersionControlFile(path, false, out);
+            requireWritableVersionControlFile(file);
+            if (file.isCheckedOut()) {
+                throw new IOException("File is already checked out to this project.");
+            }
+            if (!file.canCheckout()) {
+                throw new IOException("File cannot be checked out to this project.");
+            }
+            opened = lockVersionControlProgram(file, false);
+            releaseVersionControlProgram(opened, out);
+            requireClosedVersionControlFile(file);
+            if (!file.checkout(true, monitor)) {
+                throw new IOException("Exclusive checkout denied by the repository.");
+            }
+            out.put("status", "checked_out");
+            if (!file.isCheckedOut() || !file.isCheckedOutExclusive()
+                    || file.getCheckoutStatus() == null) {
+                throw new IOException("Repository checkout did not attach an exclusive local checkout.");
+            }
+            reopenVersionControlProgram(file, opened, out);
+            addVersionControlStatus(file, out);
+            out.put("success", true);
         } catch (Exception e) {
-            out.put("success", false);
-            out.put("error", "Could not access project data: " + e.getMessage());
-            return out;
+            versionControlFailure("Checkout", e, file, opened, out);
+        } finally {
+            unlockVersionControlProgram(opened);
         }
+        return out;
+    }
 
-        Program prog;
-        DomainFile file;
-        if (path == null || path.isEmpty()) {
-            prog = currentProgram;
-            if (prog == null) {
-                out.put("success", false);
-                out.put("error", "No current program open; supply 'path'.");
-                return out;
-            }
-            file = prog.getDomainFile();
-            path = file.getPathname();
-        } else {
-            try {
-                file = projectData.getFile(path);
-            } catch (Exception e) {
-                out.put("success", false);
-                out.put("error", "Path lookup failed: " + e.getMessage());
-                return out;
-            }
-            if (file == null) {
-                out.put("success", false);
-                out.put("error", "File not found in project: " + path);
-                return out;
-            }
-            // Only treat a same-named open program as ours if its DomainFile matches.
-            Program candidate = openPrograms.get(file.getName());
-            prog = (candidate != null && file.equals(candidate.getDomainFile())) ? candidate : null;
-        }
-
-        if (!file.isVersioned()) {
-            out.put("success", false);
-            out.put("error", "File is not under version control: " + path
-                + " (add it first, or check out a versioned file)");
-            return out;
-        }
-        if (!file.isCheckedOut()) {
-            out.put("success", false);
-            out.put("error", "File is not checked out: " + path);
-            return out;
-        }
-
+    /**
+     * Undo only this project's checkout. Unsaved edits require a keep copy;
+     * they are saved safely before DomainFile creates that private copy.
+     */
+    public synchronized Map<String, Object> undoCheckoutProgram(String path, boolean keepCopy) {
+        Map<String, Object> out = versionControlResult();
+        VersionControlProgram opened = null;
+        DomainFile file = null;
         try {
-            // Save pending edits into the local project DB, then release the
-            // open object so the checkout can be dropped on checkin.
-            if (prog != null) {
-                try {
-                    if (prog.isChanged()) {
-                        prog.save(comment.isEmpty() ? "checkin" : comment, monitor);
-                    }
-                } catch (Exception e) {
-                    out.put("success", false);
-                    out.put("error", "Save before checkin failed: " + e.getMessage());
-                    return out;
+            file = resolveVersionControlFile(path, false, out);
+            requireWritableVersionControlFile(file);
+            requireOwnedCheckout(file);
+            opened = lockVersionControlProgram(file, false);
+            releaseVersionControlProgram(opened, out);
+            requireClosedVersionControlFile(file);
+            String keepName = null;
+            if (keepCopy) {
+                String base = file.getName() + ".keep";
+                keepName = base;
+                int suffix = 0;
+                RepositoryAdapter repository = project.getProjectData().getRepository();
+                while (file.getParent().getFile(keepName) != null
+                        || repository.getItem(file.getParent().getPathname(), keepName) != null) {
+                    keepName = base + "." + (++suffix);
                 }
-                closeProgram(prog);
             }
+            file.undoCheckout(keepCopy);
+            out.put("status", "checkout_undone");
+            out.put("keep_copy", keepCopy);
+            if (keepCopy) {
+                DomainFile kept = file.getParent().getFile(keepName);
+                if (kept == null || kept.isVersioned()) {
+                    throw new IOException("Checkout was undone but the keep copy could not be verified.");
+                }
+                out.put("keep_path", kept.getPathname());
+            }
+            if (file.isCheckedOut()) {
+                throw new IOException("File remains checked out after undo checkout.");
+            }
+            reopenVersionControlProgram(file, opened, out);
+            addVersionControlStatus(file, out);
+            out.put("success", true);
+        } catch (Exception e) {
+            versionControlFailure("Undo checkout", e, file, opened, out);
+        } finally {
+            unlockVersionControlProgram(opened);
+        }
+        return out;
+    }
 
-            int versionBefore = file.getVersion();
-            final String cmt = comment;
-            final boolean keep = keepCheckedOut;
-            file.checkin(new ghidra.framework.data.CheckinHandler() {
-                public boolean keepCheckedOut() { return keep; }
-                public String getComment() { return cmt; }
+    /**
+     * Refresh a clean reader, never merge or discard local work. Reopening is
+     * required: refreshing project metadata alone leaves an old Program in memory.
+     */
+    public synchronized Map<String, Object> updateProgram(String path) {
+        Map<String, Object> out = versionControlResult();
+        VersionControlProgram opened = null;
+        DomainFile file = null;
+        try {
+            file = resolveVersionControlFile(path, false, out);
+            if (file.isCheckedOut()) {
+                throw new IOException("Update refuses a local checkout; check in or undo it first.");
+            }
+            out.put("version_before", file.getVersion());
+            opened = lockVersionControlProgram(file, false);
+            releaseVersionControlProgram(opened, out);
+            requireClosedVersionControlFile(file);
+            project.getProjectData().refresh(true);
+            file = resolveVersionControlFile(file.getPathname(), false, out);
+            if (file.isCheckedOut()) {
+                throw new IOException("File became checked out during update.");
+            }
+            requireClosedVersionControlFile(file);
+            int serverVersion = serverItem(file).getVersion();
+            if (file.getVersion() != serverVersion) {
+                throw new IOException("Project refresh did not reach the latest repository version.");
+            }
+            reopenVersionControlProgram(file, opened, out);
+            addVersionControlStatus(file, out);
+            out.put("status", "updated");
+            out.put("success", true);
+        } catch (Exception e) {
+            versionControlFailure("Update", e, file, opened, out);
+        } finally {
+            unlockVersionControlProgram(opened);
+        }
+        return out;
+    }
+
+    /** Observe local checkout identity separately from all server checkout owners. */
+    public synchronized Map<String, Object> getProgramVersionControlStatus(String path) {
+        Map<String, Object> out = versionControlResult();
+        try {
+            DomainFile file = resolveVersionControlFile(path, false, out);
+            addVersionControlStatus(file, out);
+            out.put("status", "observed");
+            out.put("success", true);
+        } catch (Exception e) {
+            out.put("error", "Version control status failed: " + e.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * Save and release a safely-owned program before checking in. Failed
+     * publication retains the saved local checkout; failures after publication
+     * report the actual server version and remaining local recovery state.
+     */
+    public synchronized Map<String, Object> checkinProgram(String path, String comment,
+            boolean keepCheckedOut) {
+        Map<String, Object> out = versionControlResult();
+        VersionControlProgram opened = null;
+        DomainFile file = null;
+        try {
+            file = resolveVersionControlFile(path, true, out);
+            requireWritableVersionControlFile(file);
+            requireOwnedCheckout(file);
+            int versionBefore = serverItem(file).getVersion();
+            out.put("version_before", versionBefore);
+            if (file.getVersion() != versionBefore) {
+                throw new IOException("Checkout is behind the repository; headless checkin cannot merge.");
+            }
+            opened = lockVersionControlProgram(file, true);
+            final String checkinComment = comment == null ? "" : comment;
+            saveVersionControlProgram(opened, checkinComment);
+            if (!file.canCheckin()) {
+                throw new IOException("File has no saved changes to check in or repository is read-only.");
+            }
+            releaseVersionControlProgram(opened, out);
+            requireClosedVersionControlFile(file);
+            file.checkin(new CheckinHandler() {
+                public boolean keepCheckedOut() { return keepCheckedOut; }
+                public String getComment() { return checkinComment; }
                 public boolean createKeepFile() { return false; }
             }, monitor);
-            int versionAfter = file.getVersion();
-
-            out.put("success", true);
-            out.put("status", "checked_in");
-            out.put("path", path);
-            out.put("version_before", versionBefore);
+            int versionAfter = serverItem(file).getVersion();
             out.put("version", versionAfter);
             out.put("version_bumped", versionAfter > versionBefore);
-            out.put("checked_out", file.isCheckedOut());
-            out.put("comment", comment);
+            if (versionAfter <= versionBefore) {
+                throw new IOException("Checkin returned without creating a repository version.");
+            }
+            out.put("status", "checked_in");
+            addVersionControlStatus(file, out);
+            if (file.isCheckedOut() != keepCheckedOut) {
+                throw new IOException("Version was committed, but the requested checkout state was not achieved.");
+            }
+            out.put("comment", checkinComment);
             out.put("keep_checked_out", keepCheckedOut);
-            Msg.info(this, "Checked in " + path + " (v" + versionBefore + " -> v" + versionAfter + ")");
-            return out;
+            out.put("success", true);
         } catch (Exception e) {
-            Msg.error(this, "Checkin failed for " + path, e);
-            out.put("success", false);
-            out.put("error", "Checkin failed (" + e.getClass().getSimpleName() + "): " + e.getMessage());
-            return out;
+            versionControlFailure("Checkin", e, file, opened, out);
+        } finally {
+            unlockVersionControlProgram(opened);
         }
+        return out;
+    }
+
+    private Map<String, Object> versionControlResult() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("success", false);
+        out.put("program_released", false);
+        return out;
+    }
+
+    private DomainFile resolveVersionControlFile(String path, boolean useCurrent,
+            Map<String, Object> out) throws IOException {
+        if (project == null) {
+            throw new IOException("No project open. Call /open_project first.");
+        }
+        ProjectData data = project.getProjectData();
+        RepositoryAdapter repository = data.getRepository();
+        if (repository == null) {
+            throw new IOException("Active project is not bound to a Ghidra Server repository.");
+        }
+        if (!repository.isConnected()) {
+            throw new IOException("Active project's repository is not connected.");
+        }
+        Program selected = null;
+        if (useCurrent && (path == null || path.isEmpty())) {
+            selected = currentProgram;
+            if (selected == null || selected.getDomainFile() == null) {
+                throw new IOException("No current project program; supply an absolute path.");
+            }
+            if (!data.getProjectLocator().equals(selected.getDomainFile().getProjectLocator())) {
+                throw new IOException("Current program does not belong to the active project.");
+            }
+            path = selected.getDomainFile().getPathname();
+        }
+        if (path == null || !path.startsWith("/") || path.endsWith("/")) {
+            throw new IOException("An exact absolute project file path is required.");
+        }
+        String[] parts = path.substring(1).split("/", -1);
+        DomainFolder folder = data.getRootFolder();
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i].isEmpty() || parts[i].equals(".") || parts[i].equals("..")) {
+                throw new IOException("Path must not contain empty, '.' or '..' components.");
+            }
+            if (i < parts.length - 1) {
+                // getFolder ignores folder-links, unlike ProjectData.getFile.
+                folder = folder.getFolder(parts[i]);
+                if (folder == null || folder.isLinked()) {
+                    throw new IOException("Project folder not found or is a link: " + path);
+                }
+            }
+        }
+        DomainFile file = folder.getFile(parts[parts.length - 1]);
+        if (file == null || !path.equals(file.getPathname())
+                || !data.getProjectLocator().equals(file.getProjectLocator())) {
+            throw new IOException("File not found in the active project: " + path);
+        }
+        out.put("path", file.getPathname());
+        Class<?> objectClass = file.getDomainObjectClass();
+        if (file.isLink() || objectClass == null || !Program.class.isAssignableFrom(objectClass)) {
+            throw new IOException("Path must identify a Program, not a link or another content type.");
+        }
+        if (!file.isVersioned() || file.isHijacked()) {
+            throw new IOException("File is not a versioned Program or has a private hijacking copy.");
+        }
+        if (selected != null && !sameVersionControlFile(file, selected.getDomainFile())) {
+            throw new IOException("Current program is not the resolved project file.");
+        }
+        serverItem(file); // A live lookup fails explicitly on missing files or connectivity errors.
+        return file;
+    }
+
+    private RepositoryItem serverItem(DomainFile file) throws IOException {
+        RepositoryItem item = project.getProjectData().getRepository()
+            .getItem(file.getParent().getPathname(), file.getName());
+        if (item == null || !"Program".equals(item.getContentType())) {
+            throw new IOException("Versioned Program not found in the active repository.");
+        }
+        String id = file.getFileID();
+        if (id != null && item.getFileID() != null && !id.equals(item.getFileID())) {
+            throw new IOException("Local and repository file identities differ.");
+        }
+        return item;
+    }
+
+    private void requireWritableVersionControlFile(DomainFile file) throws IOException {
+        if (!file.isInWritableProject() || file.isReadOnly()) {
+            throw new IOException("Version control operation requires a writable local project file.");
+        }
+    }
+
+    private void requireOwnedCheckout(DomainFile file) throws IOException {
+        ItemCheckoutStatus checkout = file.getCheckoutStatus();
+        if (!file.isCheckedOut() || checkout == null) {
+            throw new IOException("File has no server checkout attached to this local project.");
+        }
+        String user = project.getProjectData().getRepository().getUser().getName();
+        if (!user.equals(checkout.getUser())) {
+            throw new IOException("Local checkout belongs to another repository user.");
+        }
+    }
+
+    private boolean sameVersionControlFile(DomainFile file, DomainFile other) {
+        if (other == null || !file.getPathname().equals(other.getPathname())
+                || !file.getProjectLocator().equals(other.getProjectLocator())) {
+            return false;
+        }
+        String id = file.getFileID();
+        String otherId = other.getFileID();
+        return id == null || otherId == null || id.equals(otherId);
+    }
+
+    private Program versionControlProgram(DomainFile file) throws IOException {
+        Program found = null;
+        for (Program program : openPrograms.values()) {
+            if (sameVersionControlFile(file, program.getDomainFile())) {
+                if (found != null && found != program) {
+                    throw new IOException("Multiple open instances refer to this project file.");
+                }
+                found = program;
+            }
+        }
+        return found;
+    }
+
+    private static class VersionControlProgram {
+        final Program program;
+        final boolean wasCurrent;
+        boolean locked;
+        boolean released;
+        boolean reopenAttempted;
+
+        VersionControlProgram(Program program, boolean wasCurrent) {
+            this.program = program;
+            this.wasCurrent = wasCurrent;
+        }
+    }
+
+    private void requireIdleVersionControlProgram(Program program) throws IOException {
+        List<Object> consumers = program.getConsumerList();
+        if (consumers.size() != 1 || consumers.get(0) != this) {
+            throw new IOException("Program is in use by another consumer.");
+        }
+        if (program.isClosed() || program.isLocked()
+                || program.getCurrentTransactionInfo() != null || program.hasTerminatedTransaction()) {
+            throw new IOException("Program is busy, locked, or has an active transaction.");
+        }
+        if (program.getSynchronizedDomainObjects() != null) {
+            throw new IOException("Program shares a transaction manager with another domain object.");
+        }
+        if (AutoAnalysisManager.hasAutoAnalysisManager(program)
+                && AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()) {
+            throw new IOException("Program analysis is still running.");
+        }
+    }
+
+    private VersionControlProgram lockVersionControlProgram(DomainFile file, boolean allowDirty)
+            throws IOException {
+        if (file.isBusy() || file.canRecover()) {
+            throw new IOException("File is busy or has recovery data; recover it before version control.");
+        }
+        Program program = versionControlProgram(file);
+        for (Object consumer : file.getConsumers()) {
+            if (consumer != this) {
+                throw new IOException("Project file is in use by another consumer.");
+            }
+        }
+        if (file.isOpen() && program == null) {
+            throw new IOException("Project file is open outside this provider.");
+        }
+        if (program == null) {
+            if (file.isChanged()) {
+                throw new IOException("File has unsaved changes outside this provider.");
+            }
+            return null;
+        }
+        requireIdleVersionControlProgram(program);
+        VersionControlProgram opened = new VersionControlProgram(program, currentProgram == program);
+        if (!program.lock("Shared project version control")) {
+            throw new IOException("Program has an active transaction.");
+        }
+        opened.locked = true;
+        if (!allowDirty && (program.isChanged() || file.isChanged())) {
+            unlockVersionControlProgram(opened);
+            throw new IOException("Operation refuses unsaved program changes.");
+        }
+        return opened;
+    }
+
+    private void saveVersionControlProgram(VersionControlProgram opened, String comment)
+            throws Exception {
+        if (opened != null && opened.program.isChanged()) {
+            if (!opened.program.canSave()) {
+                throw new IOException("Unsaved edits cannot be saved to this project file.");
+            }
+            opened.program.save(comment, monitor);
+            if (opened.program.isChanged()) {
+                throw new IOException("Program still has unsaved changes after save.");
+            }
+        }
+    }
+
+    private void unlockVersionControlProgram(VersionControlProgram opened) {
+        if (opened != null && opened.locked) {
+            opened.program.unlock();
+            opened.locked = false;
+        }
+    }
+
+    private void releaseVersionControlProgram(VersionControlProgram opened, Map<String, Object> out)
+            throws IOException {
+        out.put("program_released", false);
+        if (opened == null) {
+            return;
+        }
+        // Ghidra forbids closing a locked domain object. Recheck after unlocking;
+        // never force an outstanding transaction or release another consumer.
+        unlockVersionControlProgram(opened);
+        requireIdleVersionControlProgram(opened.program);
+        if (opened.program.isChanged()) {
+            throw new IOException("Program changed before release; local edits were preserved.");
+        }
+        opened.program.release(this);
+        opened.released = true;
+        out.put("program_released", true);
+        for (Map.Entry<String, Program> entry : openPrograms.entrySet()) {
+            openPrograms.remove(entry.getKey(), opened.program);
+        }
+        if (currentProgram == opened.program) {
+            currentProgram = openPrograms.isEmpty() ? null : openPrograms.values().iterator().next();
+        }
+        if (!opened.program.isClosed()) {
+            throw new IOException("Program acquired another consumer before release; operation stopped.");
+        }
+    }
+
+    private void requireClosedVersionControlFile(DomainFile file) throws IOException {
+        if (file.isOpen() || file.isBusy() || file.isChanged() || !file.getConsumers().isEmpty()
+                || file.canRecover()) {
+            throw new IOException("File is still in use, dirty, busy, or has recovery data.");
+        }
+    }
+
+    private void reopenVersionControlProgram(DomainFile file, VersionControlProgram opened,
+            Map<String, Object> out) throws Exception {
+        if (opened == null || !opened.released || opened.reopenAttempted) {
+            return;
+        }
+        opened.reopenAttempted = true;
+        out.put("program_reopened", false);
+        Program collision = openPrograms.get(file.getName());
+        if (collision != null) {
+            throw new IOException("Cannot reopen without displacing another open program.");
+        }
+        // Never delete crash-recovery data as a side effect of recovery/reload.
+        Program program = (Program) file.getDomainObject(this, true, true, monitor);
+        if (program == null) {
+            throw new IOException("Project file did not reopen.");
+        }
+        openPrograms.put(program.getName(), program);
+        if (opened.wasCurrent || currentProgram == null) {
+            currentProgram = program;
+        }
+        out.put("program_reopened", true);
+    }
+
+    private void versionControlFailure(String operation, Exception error, DomainFile file,
+            VersionControlProgram opened, Map<String, Object> out) {
+        out.put("success", false);
+        out.put("error", operation + " failed (" + error.getClass().getSimpleName() + "): "
+            + error.getMessage());
+        unlockVersionControlProgram(opened);
+        if (file != null && opened != null && opened.released && !opened.reopenAttempted) {
+            try {
+                reopenVersionControlProgram(file, opened, out);
+            } catch (Exception reopenError) {
+                out.put("program_reopened", false);
+                out.put("reopen_error", reopenError.getMessage());
+            }
+        }
+        if (file != null) {
+            try {
+                addVersionControlStatus(file, out);
+                if (operation.equals("Checkin") && out.get("version_before") instanceof Integer) {
+                    int version = (Integer) out.get("server_version");
+                    out.put("version", version);
+                    out.put("version_bumped", version > (Integer) out.get("version_before"));
+                }
+            } catch (Exception observationError) {
+                out.put("state_error", observationError.getMessage());
+            }
+        }
+    }
+
+    private void addVersionControlStatus(DomainFile file, Map<String, Object> out)
+            throws IOException {
+        Program program = versionControlProgram(file);
+        out.put("file_id", file.getFileID());
+        out.put("local_version", file.getVersion());
+        out.put("checked_out", file.isCheckedOut());
+        out.put("checked_out_exclusive", file.isCheckedOutExclusive());
+        out.put("modified_since_checkout", file.modifiedSinceCheckout());
+        out.put("open", file.isOpen() || program != null);
+        out.put("dirty", file.isChanged() || (program != null && program.isChanged()));
+        out.put("busy", file.isBusy() || (program != null && (program.isLocked()
+            || program.getCurrentTransactionInfo() != null
+            || (AutoAnalysisManager.hasAutoAnalysisManager(program)
+                && AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()))));
+        out.put("recovery_available", file.canRecover());
+        int serverVersion = serverItem(file).getVersion();
+        ItemCheckoutStatus local = file.getCheckoutStatus();
+        ItemCheckoutStatus[] checkouts = file.getCheckouts();
+        List<Map<String, Object>> owners = new ArrayList<>();
+        if (checkouts != null) {
+            for (ItemCheckoutStatus checkout : checkouts) {
+                Map<String, Object> owner = new LinkedHashMap<>();
+                owner.put("checkout_id", checkout.getCheckoutId());
+                owner.put("owner", checkout.getUser());
+                owner.put("project", checkout.getProjectPath());
+                owner.put("checkout_type", checkout.getCheckoutType().toString());
+                owner.put("version", checkout.getCheckoutVersion());
+                owner.put("local", local != null
+                    && local.getCheckoutId() == checkout.getCheckoutId());
+                owners.add(owner);
+            }
+        }
+        out.put("server_version", serverVersion);
+        out.put("checkout_id", local == null ? null : local.getCheckoutId());
+        out.put("checkout_owner", local == null ? null : local.getUser());
+        out.put("checkouts", owners);
     }
 
     /**
@@ -1466,6 +1895,451 @@ public class HeadlessProgramProvider implements ProgramProvider {
      */
     public boolean hasProject() {
         return project != null;
+    }
+
+    /** Cheap provider barrier for native work that can outlive an HTTP handler. */
+    public List<Map<String, Object>> inspectBusyWriteWork() {
+        List<Map<String, Object>> busy = null;
+        for (Program program : openPrograms.values()) {
+            boolean closed = program.isClosed();
+            boolean locked = program.isLocked();
+            boolean transaction = program.getCurrentTransactionInfo() != null;
+            boolean terminated = program.hasTerminatedTransaction();
+            boolean analyzing = AutoAnalysisManager.hasAutoAnalysisManager(program)
+                && AutoAnalysisManager.getAnalysisManager(program).isAnalyzing();
+            DomainFile file = program.getDomainFile();
+            boolean fileBusy = file != null && file.isBusy();
+            if (closed || locked || transaction || terminated || analyzing || fileBusy) {
+                if (busy == null) busy = new ArrayList<>();
+                List<String> reasons = new ArrayList<>();
+                if (closed) reasons.add("closed_program");
+                if (locked) reasons.add("program_locked");
+                if (transaction) reasons.add("active_transaction");
+                if (terminated) reasons.add("terminated_transaction");
+                if (analyzing) reasons.add("auto_analysis");
+                if (fileBusy) reasons.add("domain_file_busy");
+                ProjectLocator locator = file == null ? null : file.getProjectLocator();
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("project", locator == null ? "" : locator.toString());
+                item.put("path", file == null ? program.getName() : file.getPathname());
+                item.put("program", program.getName());
+                item.put("reasons", reasons);
+                busy.add(item);
+            }
+        }
+        return busy == null ? List.of() : busy;
+    }
+
+    /**
+     * Persist only changed, safely-owned objects. This never publishes a repository version,
+     * ends a transaction, or releases a native checkout. Busy objects remain live and are
+     * retried by a worker scoped strictly to those objects, not by an idle lease heartbeat.
+     */
+    public Map<String, Object> checkpointWriteWork(Path directory, String operation) {
+        Map<String, Object> result;
+        synchronized (this) {
+            result = checkpointWriteWork(directory, operation, new ArrayList<>(openPrograms.values()));
+        }
+        drainCheckpointCallbacks();
+        return result;
+    }
+
+    /**
+     * The request-local supplier must be lock-free: it is captured under this provider's
+     * monitor. Its returned callback (or null) is invoked only outside that monitor.
+     */
+    public void setNativeWorkCompletionSupplier(java.util.function.Supplier<Runnable> supplier) {
+        nativeWorkCompletionSupplier = java.util.Objects.requireNonNull(supplier);
+    }
+
+    private Map<String, Object> checkpointWriteWork(Path directory, String operation,
+            Collection<Program> programs) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        List<Map<String, Object>> saved = new ArrayList<>();
+        List<Map<String, Object>> pending = new ArrayList<>();
+        List<Map<String, Object>> failures = new ArrayList<>();
+        out.put("success", false);
+        out.put("deferred", false);
+        out.put("checkpoint_id", null);
+        out.put("programs", saved);
+        out.put("latest_by_program", Map.of());
+        String logicalOperation = operation != null && operation.matches("[A-Za-z0-9_./-]{1,100}")
+            ? operation : "write";
+        ProjectLocator locator = project == null ? null : project.getProjectData().getProjectLocator();
+        String projectIdentity = locator == null ? "" : locator.toString();
+        try (WriteCheckpointStore store = new WriteCheckpointStore(directory, locator)) {
+            out.put("checkpoint_id", store.lastId());
+            out.put("latest_by_program", store.latestByProgram(projectIdentity));
+            for (Program program : programs) {
+                WriteCheckpointStore.Entry entry = null;
+                try {
+                    DomainFile file = program.getDomainFile();
+                    boolean transientProgram = !isPersistedWriteBatchProgram(file);
+                    boolean dirty = program.isChanged() || (file != null && file.isChanged());
+                    WriteCheckpointStore.Entry unrecorded = unrecordedCheckpoints.get(program);
+                    // Analysis may be admitted before its first change. A clean-but-active
+                    // object still needs a scoped durability boundary when native work ends.
+                    boolean nativeBusy = !program.isClosed() && (program.isLocked()
+                        || program.getCurrentTransactionInfo() != null || program.hasTerminatedTransaction()
+                        || program.getSynchronizedDomainObjects() != null || (file != null && file.isBusy())
+                        || (AutoAnalysisManager.hasAutoAnalysisManager(program)
+                            && AutoAnalysisManager.getAnalysisManager(program).isAnalyzing()));
+                    if (!dirty && !transientProgram && unrecorded == null && !nativeBusy) {
+                        finishDeferredCheckpoint(program);
+                        continue;
+                    }
+                    String busy = checkpointBusyReason(program);
+                    if (busy != null) {
+                        Map<String, Object> item = checkpointProgramIdentity(program);
+                        item.put("reason", busy);
+                        if (program.isClosed()) {
+                            item.put("error", "Program closed before pending work became durable.");
+                            failures.add(item);
+                            finishDeferredCheckpoint(program);
+                        } else {
+                            pending.add(item);
+                            deferredCheckpoints.computeIfAbsent(program, ignored ->
+                                new DeferredCheckpoint(directory, logicalOperation, nativeWorkCompletionSupplier.get()));
+                        }
+                        continue;
+                    }
+                    if (!program.lock("Durable MCP write checkpoint")) {
+                        Map<String, Object> item = checkpointProgramIdentity(program);
+                        item.put("reason", "active_transaction");
+                        pending.add(item);
+                        deferredCheckpoints.computeIfAbsent(program, ignored ->
+                            new DeferredCheckpoint(directory, logicalOperation, nativeWorkCompletionSupplier.get()));
+                        continue;
+                    }
+                    try {
+                        // Native modification locks nest. Validate ownership again after acquiring ours.
+                        requireCheckpointOwnership(program);
+                        long modification = program.getModificationNumber();
+                        WriteCheckpointStore.Entry previous = checkpointedPrograms.get(program);
+                        if (previous != null && previous.modification == modification
+                                && checkpointIdentityMatches(previous, program) && store.contains(previous)
+                                && (previous.snapshot_path == null
+                                    || java.nio.file.Files.isRegularFile(Path.of(previous.snapshot_path),
+                                        java.nio.file.LinkOption.NOFOLLOW_LINKS))) {
+                            finishDeferredCheckpoint(program);
+                            continue;
+                        }
+                        if (unrecorded != null && unrecorded.modification == modification
+                                && checkpointIdentityMatches(unrecorded, program)) {
+                            entry = unrecorded;
+                            if (entry.snapshot_path != null) store.syncSnapshot(Path.of(entry.snapshot_path));
+                        } else {
+                            entry = new WriteCheckpointStore.Entry();
+                            entry.project = file == null || file.getProjectLocator() == null
+                                ? projectIdentity : file.getProjectLocator().toString();
+                            entry.path = file == null ? program.getName() : file.getPathname();
+                            entry.file_id = file == null ? null : file.getFileID();
+                            entry.checkpoint_id = UUID.randomUUID().toString();
+                            entry.operation = logicalOperation;
+                            // Only the exact active project's writable backing file may receive a save.
+                            DomainFile backing = file == null || project == null ? null
+                                : project.getProjectData().getFile(file.getPathname());
+                            boolean nativeSave = dirty && !transientProgram && program.canSave()
+                                && file != null && file.isInWritableProject() && !file.isReadOnly()
+                                && locator != null && locator.equals(file.getProjectLocator())
+                                && backing != null && backing.getFileID() != null
+                                && backing.getFileID().equals(file.getFileID())
+                                && sameVersionControlFile(backing, file);
+                            if (nativeSave) {
+                                try {
+                                    program.save("MCP write checkpoint", monitor);
+                                    if (program.isChanged() || file.isChanged()) {
+                                        throw new IOException("Program still has unsaved changes after native save.");
+                                    }
+                                    entry.kind = "native_save";
+                                } catch (Exception saveError) {
+                                    // A failed save is not proof of durability. Preserve the live state independently.
+                                    entry.save_error = saveError.getClass().getSimpleName() + ": " + saveError.getMessage();
+                                }
+                            }
+                            if (entry.kind == null) {
+                                entry.kind = "snapshot";
+                                Path snapshot = store.snapshotPath(entry.checkpoint_id);
+                                entry.snapshot_path = snapshot.toString();
+                                program.saveToPackedFile(snapshot.toFile(), monitor);
+                                entry.modification = program.getModificationNumber();
+                                unrecordedCheckpoints.put(program, entry);
+                                store.syncSnapshot(snapshot);
+                            }
+                            entry.modification = program.getModificationNumber();
+                            // A manifest failure must not turn a successful native save into an invisible no-op.
+                            unrecordedCheckpoints.put(program, entry);
+                        }
+                        store.record(entry);
+                        checkpointedPrograms.put(program, entry);
+                        unrecordedCheckpoints.remove(program);
+                        finishDeferredCheckpoint(program);
+                        saved.add(entry.result());
+                        out.put("checkpoint_id", store.lastId());
+                        out.put("latest_by_program", store.latestByProgram(projectIdentity));
+                    } finally {
+                        program.unlock();
+                    }
+                } catch (Exception error) {
+                    Map<String, Object> item = checkpointProgramIdentity(program);
+                    item.put("error", error.getClass().getSimpleName() + ": " + error.getMessage());
+                    if (entry != null && entry.snapshot_path != null) {
+                        item.put("snapshot_path", entry.snapshot_path);
+                    }
+                    failures.add(item);
+                    finishDeferredCheckpoint(program);
+                }
+            }
+            out.put("success", failures.isEmpty() && pending.isEmpty());
+        } catch (Exception error) {
+            out.put("error", "Checkpoint storage failed (" + error.getClass().getSimpleName()
+                + "): " + error.getMessage());
+            out.put("code", "checkpoint_failed");
+            out.put("success", false);
+            // Stop scoped retries on storage failures; never replay uncertain native writes.
+            for (Program program : programs) {
+                if (checkpointBusyReason(program) == null || program.isClosed()) finishDeferredCheckpoint(program);
+            }
+        }
+        out.put("deferred", !pending.isEmpty());
+        if (!pending.isEmpty()) {
+            out.put("pending", pending);
+            if (!out.containsKey("error")) {
+                out.put("code", "checkpoint_deferred");
+                out.put("error", "Native work is not idle; checkpoint durability is pending.");
+            }
+        }
+        if (!failures.isEmpty()) {
+            out.put("failures", failures);
+            out.put("code", "checkpoint_failed");
+            out.put("error", "Checkpoint failed; live work and any snapshot output were retained.");
+        }
+        if (backgroundCheckpointResult != null) out.put("last_background_checkpoint", backgroundCheckpointResult);
+        startCheckpointWorker();
+        return out;
+    }
+
+    private boolean checkpointIdentityMatches(WriteCheckpointStore.Entry entry, Program program) {
+        DomainFile file = program.getDomainFile();
+        return java.util.Objects.equals(entry.path, file == null ? program.getName() : file.getPathname())
+            && java.util.Objects.equals(entry.file_id, file == null ? null : file.getFileID())
+            && java.util.Objects.equals(entry.project, file == null || file.getProjectLocator() == null
+                ? (project == null ? "" : project.getProjectData().getProjectLocator().toString())
+                : file.getProjectLocator().toString());
+    }
+
+    private Map<String, Object> checkpointProgramIdentity(Program program) {
+        DomainFile file = program.getDomainFile();
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("path", file == null ? program.getName() : file.getPathname());
+        item.put("file_id", file == null ? null : file.getFileID());
+        return item;
+    }
+
+    private void requireCheckpointOwnership(Program program) throws IOException {
+        List<Object> consumers = program.getConsumerList();
+        if (consumers.size() != 1 || consumers.get(0) != this) {
+            throw new IOException("Program has foreign consumers; no save or snapshot was attempted.");
+        }
+        DomainFile file = program.getDomainFile();
+        if (file != null) {
+            for (Object consumer : file.getConsumers()) {
+                if (consumer != this) throw new IOException("Project file has foreign consumers.");
+            }
+        }
+    }
+
+    private String checkpointBusyReason(Program program) {
+        if (program.isClosed()) return "closed_program";
+        try {
+            requireIdleVersionControlProgram(program);
+            requireCheckpointOwnership(program);
+            DomainFile file = program.getDomainFile();
+            if (file != null && file.isBusy()) return "domain_file_busy";
+            return null;
+        } catch (IOException busy) {
+            return busy.getMessage();
+        }
+    }
+
+    private static final class DeferredCheckpoint {
+        final Path directory;
+        final String operation;
+        final Runnable completion;
+
+        DeferredCheckpoint(Path directory, String operation, Runnable completion) {
+            this.directory = directory;
+            this.operation = operation;
+            this.completion = completion;
+        }
+    }
+
+    private void finishDeferredCheckpoint(Program program) {
+        DeferredCheckpoint scope = deferredCheckpoints.remove(program);
+        if (scope != null) completedCheckpointScopes.add(scope);
+    }
+
+    /** Completion callbacks must never run under the provider monitor. */
+    private void drainCheckpointCallbacks() {
+        List<DeferredCheckpoint> completed;
+        synchronized (this) {
+            completed = new ArrayList<>(completedCheckpointScopes);
+            completedCheckpointScopes.clear();
+        }
+        for (DeferredCheckpoint scope : completed) {
+            if (scope.completion != null) scope.completion.run();
+        }
+    }
+
+    private void startCheckpointWorker() {
+        if (deferredCheckpoints.isEmpty() || checkpointWorker != null) return;
+        checkpointWorker = new Thread(() -> {
+            boolean restart = false;
+            try {
+                while (true) {
+                    Map<Program, DeferredCheckpoint> ready = new IdentityHashMap<>();
+                    synchronized (HeadlessProgramProvider.this) {
+                        if (deferredCheckpoints.isEmpty()) {
+                            restart = true; // Only a clean drain may hand newly queued work to another worker.
+                            return;
+                        }
+                        for (Map.Entry<Program, DeferredCheckpoint> task : deferredCheckpoints.entrySet()) {
+                            if (checkpointBusyReason(task.getKey()) == null || task.getKey().isClosed()) {
+                                ready.put(task.getKey(), task.getValue());
+                            }
+                        }
+                        for (Program program : ready.keySet()) finishDeferredCheckpoint(program);
+                    }
+                    for (Map.Entry<Program, DeferredCheckpoint> task : ready.entrySet()) {
+                        synchronized (HeadlessProgramProvider.this) {
+                            DeferredCheckpoint request = task.getValue();
+                            backgroundCheckpointResult = null;
+                            backgroundCheckpointResult = checkpointWriteWork(request.directory,
+                                request.operation, List.of(task.getKey()));
+                            if (!Boolean.TRUE.equals(backgroundCheckpointResult.get("success"))
+                                    && !Boolean.TRUE.equals(backgroundCheckpointResult.get("deferred"))) {
+                                Msg.error(this, "Deferred checkpoint failed: " + backgroundCheckpointResult);
+                            }
+                        }
+                    }
+                    drainCheckpointCallbacks();
+                    Thread.sleep(250);
+                }
+            } catch (InterruptedException interrupted) {
+                restart = false;
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException | LinkageError error) {
+                restart = false;
+                synchronized (HeadlessProgramProvider.this) {
+                    backgroundCheckpointResult = Map.of("success", false, "code", "checkpoint_failed",
+                        "error", error.getClass().getSimpleName() + ": " + error.getMessage());
+                }
+                Msg.error(this, "Deferred checkpoint worker failed; live work was retained.", error);
+            } finally {
+                synchronized (HeadlessProgramProvider.this) {
+                    checkpointWorker = null;
+                    if (restart) startCheckpointWorker();
+                }
+            }
+        }, "ghidra-mcp-pending-checkpoint");
+        checkpointWorker.setDaemon(true);
+        checkpointWorker.start();
+    }
+
+    /**
+     * Inspect only local pending work, never other users' repository checkouts.
+     * The private filesystem's throwing inventory methods avoid the cached,
+     * failure-swallowing DomainFolder listing APIs. No files are opened or changed.
+     */
+    public synchronized List<Map<String, Object>> inspectPendingWriteWork() throws IOException {
+        Map<String, Map<String, Object>> pending = new LinkedHashMap<>();
+        if (project != null) {
+            ProjectData data = project.getProjectData();
+            if (!(data instanceof DefaultProjectData localData)) {
+                throw new IOException("The current project's local storage cannot be inspected.");
+            }
+            FileSystem files = localData.getPrivateFileSystem();
+            if (!files.isOnline()) {
+                throw new IOException("The current project's local storage is offline.");
+            }
+            inspectPendingFolder(data, files, "/", pending);
+        }
+        // Include all open programs, including imported, not-yet-persisted objects.
+        for (Program program : openPrograms.values()) {
+            DomainFile file = program.getDomainFile();
+            boolean transientProgram = !isPersistedWriteBatchProgram(file);
+            boolean dirty = program.isChanged() || (file != null && file.isChanged());
+            boolean checkedOut = file != null && file.isCheckedOut();
+            boolean recovery = file != null && file.canRecover();
+            if (transientProgram || dirty || checkedOut || recovery) {
+                addPendingWriteWork(pending, file, program.getName(), transientProgram,
+                    checkedOut, dirty, recovery);
+            }
+        }
+        return new ArrayList<>(pending.values());
+    }
+
+    private boolean isPersistedWriteBatchProgram(DomainFile file) {
+        if (file == null || file.getProjectLocator() == null
+                || file.getProjectLocator().isTransient()) {
+            return false;
+        }
+        if (file.exists()) {
+            return true;
+        }
+        // Read-only versioned programs use DomainFileProxy, whose exists() is
+        // always false. Match the backing project's file identity, not its name.
+        if (project == null || file.getFileID() == null) {
+            return false;
+        }
+        ProjectData data = project.getProjectData();
+        if (!data.getProjectLocator().equals(file.getProjectLocator())) {
+            return false;
+        }
+        DomainFile backing = data.getFile(file.getPathname());
+        return backing != null && file.getFileID().equals(backing.getFileID());
+    }
+
+    private void inspectPendingFolder(ProjectData data, FileSystem files, String folder,
+            Map<String, Map<String, Object>> pending) throws IOException {
+        for (FolderItem item : files.getItems(folder)) {
+            String path = item.getPathName();
+            DomainFile file = data.getFile(path);
+            if (file == null || !path.equals(file.getPathname())
+                    || !data.getProjectLocator().equals(file.getProjectLocator())) {
+                throw new IOException("Local project file could not be resolved: " + path);
+            }
+            boolean checkedOut = item.isCheckedOut() || file.isCheckedOut();
+            boolean dirty = file.isChanged();
+            boolean recovery = item.canRecover() || file.canRecover();
+            if (checkedOut || dirty || recovery) {
+                addPendingWriteWork(pending, file, file.getName(), false,
+                    checkedOut, dirty, recovery);
+            }
+        }
+        for (String child : files.getFolderNames(folder)) {
+            inspectPendingFolder(data, files, folder.equals("/") ? "/" + child : folder + "/" + child,
+                pending);
+        }
+    }
+
+    private void addPendingWriteWork(Map<String, Map<String, Object>> pending, DomainFile file,
+            String programName, boolean transientProgram, boolean checkedOut, boolean dirty,
+            boolean recovery) {
+        ProjectLocator locator = file == null ? null : file.getProjectLocator();
+        String projectPath = locator == null ? "" : locator.toString();
+        String path = file == null ? programName : file.getPathname();
+        String key = projectPath + "\0" + path;
+        Map<String, Object> existing = pending.get(key);
+        Map<String, Object> item = existing == null ? new LinkedHashMap<>() : existing;
+        item.put("project", projectPath);
+        item.put("path", path);
+        item.put("program", programName);
+        item.put("transient", transientProgram);
+        item.put("checked_out", checkedOut || (existing != null && Boolean.TRUE.equals(existing.get("checked_out"))));
+        item.put("dirty", dirty || (existing != null && Boolean.TRUE.equals(existing.get("dirty"))));
+        item.put("recovery_available", recovery || (existing != null && Boolean.TRUE.equals(existing.get("recovery_available"))));
+        pending.put(key, item);
     }
 
     /**

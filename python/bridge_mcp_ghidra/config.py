@@ -73,6 +73,10 @@ MANAGEMENT_TOOL_NAMES = {
     "check_tools",
     "search_tools",
     "import_file",
+    "save_write_plan",
+    "get_write_plan",
+    "apply_write_plan",
+    "resolve_write_plan_step",
 }
 
 # WinDbg debugger proxy tools (Phase 1+2+3). The standalone debugger server

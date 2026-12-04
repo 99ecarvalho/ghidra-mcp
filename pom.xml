@@ -156,6 +156,13 @@
             <version>2.0.6.1</version>
             <scope>test</scope>
         </dependency>
+        <!-- AutoAnalysisManager's static registry uses the SDK's collections implementation. -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-collections4</artifactId>
+            <version>4.6.0</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
     <build>
         <finalName>${project.artifactId}-${project.version}</finalName>

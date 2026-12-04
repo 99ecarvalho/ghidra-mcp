@@ -4,6 +4,51 @@ Complete version history for the Ghidra MCP Server project.
 
 ---
 
+## Unreleased
+
+### Changed
+
+- **Breaking headless API safety change:** mutations now require a per-call
+  write-batch token, including legacy GET save/switch/open operations. Read-only
+  calls remain available. `begin_write_batch`, `renew_write_batch`,
+  `end_write_batch`, and `get_write_batch_status` provide exclusive local
+  ownership and five-minute progress-based inactivity, without an idle heartbeat.
+- Long active work has no absolute lifetime cutoff. A live contender requests
+  cooperative handoff after 30 minutes, at a coherent group boundary; expiring
+  waiting claims prevent abandoned queue entries from blocking other agents.
+- Expired/restarted tokens are fenced out. Pending checkouts, dirty data and
+  recovery data require explicit adoption; leases never silently discard,
+  publish or terminate native Ghidra checkouts. A running operation prevents
+  handoff even after expiry.
+- The MCP bridge forwards explicit tokens in request-local headers, isolates
+  callers sharing a bridge, rejects unsupported backends, and does not replay
+  uncertain writes.
+
+### Added
+
+- Durable write plans keep research evidence and proposed edits outside Ghidra
+  locks. Finite application groups revalidate the analyzed file/version, acquire
+  exclusive checkout, checkpoint edits, check in complete groups and release
+  ownership. Cancellation stops at a safe boundary; uncertain writes require
+  explicit review instead of automatic replay.
+- Protected headless writes checkpoint before successful acknowledgement.
+  Unsavable dirty snapshots receive private recovery copies outside the project;
+  closing or replacing a project refuses to discard work whose checkpoint failed.
+
+### Fixed
+
+- Headless shared-project checkout, checkin, and undo now act on the exact
+  program path in the current server-bound project. Checkout is exclusive and
+  attached to the local project; an optional `repo` must match that project's
+  repository. Checkin preserves live work and reports actual version changes.
+- Headless undo checkout preserves a saved local copy by default (`keep=true`).
+  `keep=false` intentionally discards saved local changes; unsaved live edits
+  are refused.
+- Added headless `POST /update_program` (`path` in the body) to refresh clean
+  readers to the latest server version, refusing checkouts or dirty local work,
+  and read-only `GET /get_program_version_control_status` (`path` in the query)
+  to report local/server versions and server checkout owners.
+
 ## v6.0.0 - 2026-07-25 (major: security hardening with a breaking default, program storage tools, provider resilience)
 
 > **⚠️ Breaking change.** The HTTP servers now reject cross-origin browser
