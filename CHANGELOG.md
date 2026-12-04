@@ -46,7 +46,7 @@ Complete version history for the Ghidra MCP Server project.
   503 with `repository_status: unavailable` if it cannot be reached, even
   when loaded programs remain readable locally. Local-only projects remain
   healthy. A probe never takes over a checkout or reopens the project.
-  The HTTP probe waits at most 350 ms, shares one in-flight RMI call, and
+  The HTTP probe waits at most one second, shares one in-flight RMI call, and
   reuses recent results for one second; a silent upstream cannot accumulate probes.
 - Abandoned lease contenders no longer reserve an idle MCP for minutes.
   Durable plans briefly retry known contention and return `waiting_for_lease`

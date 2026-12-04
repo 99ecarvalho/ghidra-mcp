@@ -12,7 +12,8 @@ import java.util.concurrent.TimeoutException;
 
 /** Readiness checks share one native probe; a hung RMI call never accumulates work. */
 final class RepositoryHealthProbe implements AutoCloseable {
-    private static final long WAIT_MILLIS = 350;
+    // Leave room for TLS/RMI round trips on remote links, below the launcher's 3 s limit.
+    private static final long WAIT_MILLIS = 1_000;
     private static final long CACHE_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor(task -> {
