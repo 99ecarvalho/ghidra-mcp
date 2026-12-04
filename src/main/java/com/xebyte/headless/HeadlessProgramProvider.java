@@ -73,7 +73,8 @@ public class HeadlessProgramProvider implements ProgramProvider {
     private final Map<String, Program> openPrograms = new ConcurrentHashMap<>();
     private volatile Program currentProgram;
     private final TaskMonitor monitor;
-    private Project project;
+    private volatile Project project;
+    private final RepositoryHealthProbe repositoryProbe = new RepositoryHealthProbe();
     private GhidraProject ghidraProject;  // For headless project management
     // Modification numbers are meaningful only for the same live DomainObject instance.
     private final Map<Program, WriteCheckpointStore.Entry> checkpointedPrograms = new WeakHashMap<>();
@@ -612,6 +613,26 @@ public class HeadlessProgramProvider implements ProgramProvider {
         } catch (Exception e) {
             return new ServerBindingInfo(false, null, null);
         }
+    }
+
+    enum RepositoryHealth { NOT_APPLICABLE, CONNECTED, UNAVAILABLE }
+
+    RepositoryHealth repositoryHealth() {
+        Project current = project;
+        if (current == null) return RepositoryHealth.NOT_APPLICABLE;
+        try {
+            RepositoryAdapter repository = current.getProjectData().getRepository();
+            RepositoryHealth health = repository == null ? RepositoryHealth.NOT_APPLICABLE
+                : repositoryProbe.reachable(repository) ? RepositoryHealth.CONNECTED
+                : RepositoryHealth.UNAVAILABLE;
+            return current == project ? health : RepositoryHealth.UNAVAILABLE;
+        } catch (IllegalStateException unavailable) {
+            return RepositoryHealth.UNAVAILABLE;
+        }
+    }
+
+    void stopRepositoryProbe() {
+        repositoryProbe.close();
     }
 
     /** Structured result from {@link #loadProgramFromProjectDetailed}. */

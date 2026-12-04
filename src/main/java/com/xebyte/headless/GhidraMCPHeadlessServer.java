@@ -396,7 +396,9 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         });
 
         safeContext("/health", exchange -> {
-            sendResponse(exchange, endpointHandler.getHealth());
+            Map<String, Object> health = endpointHandler.getHealth();
+            int status = "healthy".equals(health.get("status")) ? 200 : 503;
+            writeResponse(exchange, JsonHelper.toJson(health), status, "application/json; charset=UTF-8");
         });
 
         safeContext("/get_version", exchange -> {
@@ -650,6 +652,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         }
 
         if (programProvider != null) {
+            programProvider.stopRepositoryProbe();
             try {
                 System.out.println("Closing programs...");
                 programProvider.closeAllPrograms();
@@ -848,14 +851,19 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     }
 
     private void writeResponse(HttpExchange exchange, String response) throws IOException {
+        writeResponse(exchange, response, 200, "text/plain; charset=UTF-8");
+    }
+
+    private void writeResponse(HttpExchange exchange, String response, int status, String contentType)
+            throws IOException {
         byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
+        exchange.getResponseHeaders().set("Content-Type", contentType);
         // No Access-Control-Allow-Origin: the bridge is a same-host CLI
         // client, not a browser. Emitting ACAO:* on a no-auth loopback
         // server lets any web page the user visits read decompiled code
         // and drive write endpoints via fetch(). The GUI plugin's TCP
         // server has never emitted this header; aligning with it.
-        exchange.sendResponseHeaders(200, bytes.length);
+        exchange.sendResponseHeaders(status, bytes.length);
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(bytes);
         }
