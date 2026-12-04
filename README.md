@@ -679,7 +679,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `load_program` - Load a binary file into the headless server for analysis
 - `load_program_from_project` - Load program from Ghidra project (headless)
 - `open_project` - Open an existing Ghidra project (.gpr file or directory)
-- `renew_write_batch` - Explicitly renew a live write token for 1..300 seconds, bounded by 1800 seconds from acquisition
+- `renew_write_batch` - Adjust the inactivity allowance for 1..300 seconds from real protected progress
 - `restore_project` - Restore a Ghidra .gar archive into a fresh on-disk project at `parent_dir/project_name`
 - `server_status` - Check headless server connection status
 - `update_program` - Refresh an exact program path to the latest server version in the current server-bound project, reloading clean open readers; refuses checkouts and dirty local work

@@ -2349,7 +2349,7 @@
         "write_token",
         "ttl_seconds"
       ],
-      "description": "Explicitly renew a live write token for 1..300 seconds, bounded by 1800 seconds from acquisition. Expired tokens cannot be renewed."
+      "description": "Adjust the inactivity allowance for 1..300 seconds from real protected progress. Idle renewals do not extend ownership; expired tokens cannot be renewed."
     },
     {
       "path": "/resize_struct",
