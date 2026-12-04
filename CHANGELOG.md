@@ -42,6 +42,10 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- Headless `/health` now probes the active shared repository and returns HTTP
+  503 with `repository_status: unavailable` if it cannot be reached, even
+  when loaded programs remain readable locally. Local-only projects remain
+  healthy. A probe never takes over a checkout or reopens the project.
 - Abandoned lease contenders no longer reserve an idle MCP for minutes.
   Durable plans briefly retry known contention and return `waiting_for_lease`
   for safe resumption if it persists; ambiguous writes still require review.

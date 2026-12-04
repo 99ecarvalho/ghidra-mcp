@@ -26,8 +26,8 @@ import urllib.request
 
 @unittest.skipUnless(os.environ.get("GHIDRA_SHARED_TEST_CLASSPATH"), "opt-in SDK integration fixture")
 class TestSharedProjectVersionControl(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
+    def setUp(self):
+        cls = type(self)
         host_namespace = os.environ.get("GHIDRA_SHARED_TEST_HOST_NETNS")
         if not host_namespace or str(os.stat("/proc/self/ns/net").st_ino) == host_namespace:
             raise RuntimeError("Record the host network namespace before unshare; never test on the host network")
@@ -36,7 +36,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         cls.logs = []
         cls.temporary = tempfile.TemporaryDirectory(prefix="ghidra-mcp-shared-", dir=os.environ.get("TKE_SCRATCH"))
         cls.root = Path(cls.temporary.name)
-        cls.addClassCleanup(cls.cleanup)
+        self.addCleanup(cls.cleanup)
         cls.passwords = {role: secrets.token_hex(24) for role in ("admin", "a", "b", "reader")}
         password_file = cls.root / "passwords.json"
         password_file.write_text(json.dumps(cls.passwords))
@@ -44,13 +44,17 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         cls.cp = os.environ["GHIDRA_SHARED_TEST_CLASSPATH"]
         cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         cls.run_java("users", "com.xebyte.fixtures.SharedProjectFixture", str(cls.root), "users")
-        cls.start("server", "ghidra.server.remote.GhidraServer", "-a0", "-u", "-e0", "-ip", "127.0.0.1",
-                  "-i", "127.0.0.1", "-p18100", str(cls.root / "repositories"))
+        cls.start_repository()
         cls.wait_for(lambda: all("fixture_" + r in (cls.root / "repositories/users").read_text()
                                 for r in cls.passwords), "synthetic server accounts")
         cls.run_java("bootstrap", "com.xebyte.fixtures.SharedProjectFixture", str(cls.root), "bootstrap")
         for role in ("a", "b", "reader"):
             cls.start_client(role)
+
+    @classmethod
+    def start_repository(cls):
+        cls.start("server", "ghidra.server.remote.GhidraServer", "-a0", "-u", "-e0", "-ip", "127.0.0.1",
+                  "-i", "127.0.0.1", "-p18100", str(cls.root / "repositories"))
 
     @classmethod
     def java_command(cls, role, main, *args):
@@ -125,6 +129,10 @@ class TestSharedProjectVersionControl(unittest.TestCase):
 
     @classmethod
     def call(cls, role, endpoint, body=None, write_token=None, **query):
+        return cls.call_response(role, endpoint, body, write_token, **query)[1]
+
+    @classmethod
+    def call_response(cls, role, endpoint, body=None, write_token=None, **query):
         port = {"a": 18201, "b": 18202, "reader": 18203}[role]
         url = "http://127.0.0.1:" + str(port) + endpoint
         if query:
@@ -140,11 +148,12 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         except urllib.error.HTTPError as error:
             response = error
         with response:
+            status = response.status
             text = response.read().decode()
         try:
-            return json.loads(text)
+            return status, json.loads(text)
         except json.JSONDecodeError:
-            return {"text": text}
+            return status, {"text": text}
 
     @classmethod
     def log_text(cls):
@@ -403,6 +412,70 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         local = str(self.root / "clients/local/client.gpr")
         self.ok(self.call("b", "/open_project", {"path": local}))
         self.denied(self.checkout("b"))
+
+    def test_health_reports_repository_loss_after_server_restart(self):
+        original = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
+        status, health = self.call_response("a", "/health")
+        self.assertEqual((status, health["status"], health["repository_status"]),
+                         (200, "healthy", "connected"))
+        self.ok(self.checkout("a", "/Beta"))
+        self.load("a", "/Beta")
+        result = self.call("a", "/rename_function_by_address", {
+            "function_address": "1000", "new_name": "GetSavedThroughDisconnect"
+        }, program="Beta")
+        self.assertEqual(result.get("status"), "success", result)
+        local = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
+        self.assertTrue(local["modified_since_checkout"], local)
+        self.assertFalse(local["dirty"], local)  # Auto-checkpoint saved the edit, but did not publish.
+
+        client = self.processes["a"]
+        server = self.processes.pop("server")
+        try:
+            server.terminate()
+            server.wait(timeout=15)
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait()
+        # Health must notice the loss before we ask for any other remote operation.
+        status, health = self.call_response("a", "/health")
+        self.assertEqual((status, health["status"], health["repository_status"]),
+                         (503, "unavailable", "unavailable"))
+        self.assertIsNone(client.poll())
+        self.assertIn("GetSavedThroughDisconnect", self.name("a", "Beta"))
+
+        self.start_repository()
+        # A separate client's fresh open verifies the upstream server is ready.
+        self.processes["b"].terminate()
+        self.processes["b"].wait(timeout=15)
+        self.start_client("b")
+        self.assertIsNone(client.poll())
+        status, health = self.call_response("a", "/health")
+        self.assertEqual((status, health["status"]), (503, "unavailable"))
+        self.denied(self.call("a", "/get_program_version_control_status", path="/Beta"))
+        self.denied(self.checkout("b", "/Beta"))
+
+        # The probe does not reopen projects, revoke checkouts or discard local data.
+        client.terminate()
+        client.wait(timeout=15)
+        self.start_client("a", acquire=False)
+        status, health = self.call_response("a", "/health")
+        self.assertEqual((status, health["status"], health["repository_status"]),
+                         (200, "healthy", "connected"))
+        restored = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
+        self.assertEqual(restored["checkout_id"], local["checkout_id"])
+        self.assertEqual(restored["server_version"], original["server_version"])
+        self.acquire_batch("a", recover=True)
+        self.load("a", "/Beta")
+        self.assertIn("GetSavedThroughDisconnect", self.name("a", "Beta"))
+        self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Beta", "keep": False}))
+
+        self.ok(self.call("b", "/close_project", {}))
+        self.assertEqual(self.call("b", "/health")["repository_status"], "not_applicable")
+        self.ok(self.call("b", "/open_project", {"path": str(self.root / "clients/local/client.gpr")}))
+        status, health = self.call_response("b", "/health")
+        self.assertEqual((status, health["status"], health["repository_status"]),
+                         (200, "healthy", "not_applicable"))
 
 
 if __name__ == "__main__":

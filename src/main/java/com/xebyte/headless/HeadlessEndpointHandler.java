@@ -135,27 +135,21 @@ public class HeadlessEndpointHandler {
         return sb.toString();
     }
 
-    /**
-     * Health check endpoint for container orchestration (Docker, Kubernetes).
-     * Returns JSON with status, version, and program information.
-     */
-    public String getHealth() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("{");
-        sb.append("\"status\": \"healthy\",");
-        sb.append("\"version\": \"").append(VERSION).append("\",");
-
-        // Check if any program is loaded
+    /** Health and readiness of this client, including its active shared repository. */
+    public Map<String, Object> getHealth() {
+        var repository = programProvider instanceof HeadlessProgramProvider provider
+            ? provider.repositoryHealth() : HeadlessProgramProvider.RepositoryHealth.NOT_APPLICABLE;
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("status", repository == HeadlessProgramProvider.RepositoryHealth.UNAVAILABLE
+            ? "unavailable" : "healthy");
+        result.put("repository_status", repository.name().toLowerCase(Locale.ROOT));
+        result.put("version", VERSION);
         Program program = getProgram(null);
-        boolean programLoaded = (program != null);
-        sb.append("\"program_loaded\": ").append(programLoaded);
-
-        if (programLoaded) {
-            sb.append(",\"program_name\": \"").append(escapeJson(program.getName())).append("\"");
+        result.put("program_loaded", program != null);
+        if (program != null) {
+            result.put("program_name", program.getName());
         }
-
-        sb.append("}");
-        return sb.toString();
+        return result;
     }
 
     public String getMetadata(String programName) {
