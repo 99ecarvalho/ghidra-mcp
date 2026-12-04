@@ -652,6 +652,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         }
 
         if (programProvider != null) {
+            programProvider.stopRepositoryProbe();
             try {
                 System.out.println("Closing programs...");
                 programProvider.closeAllPrograms();

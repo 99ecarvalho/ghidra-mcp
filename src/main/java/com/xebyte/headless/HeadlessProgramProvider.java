@@ -74,6 +74,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
     private volatile Program currentProgram;
     private final TaskMonitor monitor;
     private volatile Project project;
+    private final RepositoryHealthProbe repositoryProbe = new RepositoryHealthProbe();
     private GhidraProject ghidraProject;  // For headless project management
     // Modification numbers are meaningful only for the same live DomainObject instance.
     private final Map<Program, WriteCheckpointStore.Entry> checkpointedPrograms = new WeakHashMap<>();
@@ -621,15 +622,17 @@ public class HeadlessProgramProvider implements ProgramProvider {
         if (current == null) return RepositoryHealth.NOT_APPLICABLE;
         try {
             RepositoryAdapter repository = current.getProjectData().getRepository();
-            // isConnected only checks for a cached handle. Read the root of this
-            // exact repository over RMI, without enumerating files or opening a Program.
             RepositoryHealth health = repository == null ? RepositoryHealth.NOT_APPLICABLE
-                : repository.isConnected() && repository.folderExists("/") ? RepositoryHealth.CONNECTED
+                : repositoryProbe.reachable(repository) ? RepositoryHealth.CONNECTED
                 : RepositoryHealth.UNAVAILABLE;
             return current == project ? health : RepositoryHealth.UNAVAILABLE;
-        } catch (IOException | IllegalStateException unavailable) {
+        } catch (IllegalStateException unavailable) {
             return RepositoryHealth.UNAVAILABLE;
         }
+    }
+
+    void stopRepositoryProbe() {
+        repositoryProbe.close();
     }
 
     /** Structured result from {@link #loadProgramFromProjectDetailed}. */

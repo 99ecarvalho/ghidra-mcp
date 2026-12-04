@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,8 @@ class TestSharedProjectVersionControl(unittest.TestCase):
     def start_repository(cls):
         cls.start("server", "ghidra.server.remote.GhidraServer", "-a0", "-u", "-e0", "-ip", "127.0.0.1",
                   "-i", "127.0.0.1", "-p18100", str(cls.root / "repositories"))
+        cls.wait_for(lambda: "Registered Ghidra Server" in (cls.root / "server.log").read_text(),
+                     "repository RMI registration")
 
     @classmethod
     def java_command(cls, role, main, *args):
@@ -428,6 +431,29 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.assertTrue(local["modified_since_checkout"], local)
         self.assertFalse(local["dirty"], local)  # Auto-checkpoint saved the edit, but did not publish.
 
+        # Keep the RMI TCP connections open but make the upstream stop replying.
+        # The old synchronous health handler hangs here, unlike a refused connection.
+        server = self.processes["server"]
+        server.send_signal(signal.SIGSTOP)
+        try:
+            self.wait_for(lambda: self.call_response("a", "/health")[0] == 503,
+                          "health expires with a silent upstream")
+            started = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=17) as requests:
+                health_calls = [requests.submit(self.call_response, "a", "/health") for _ in range(16)]
+                local_read = requests.submit(self.name, "a", "Beta")
+                self.assertIn("GetSavedThroughDisconnect", local_read.result(timeout=2))
+                for request in health_calls:
+                    status, reply = request.result(timeout=2)
+                    self.assertEqual((status, reply["repository_status"]), (503, "unavailable"))
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 3, "silent upstream delayed MCP probes or local reads")
+            print(f"16 concurrent health requests and a cached read finished in {elapsed:.2f}s", flush=True)
+        finally:
+            server.send_signal(signal.SIGCONT)
+        self.wait_for(lambda: self.call_response("a", "/health")[0] == 200,
+                      "health recovers after upstream resumes")
+
         client = self.processes["a"]
         server = self.processes.pop("server")
         try:
@@ -438,6 +464,8 @@ class TestSharedProjectVersionControl(unittest.TestCase):
                 server.kill()
                 server.wait()
         # Health must notice the loss before we ask for any other remote operation.
+        self.wait_for(lambda: self.call_response("a", "/health")[0] == 503,
+                      "health expires after repository stop")
         status, health = self.call_response("a", "/health")
         self.assertEqual((status, health["status"], health["repository_status"]),
                          (503, "unavailable", "unavailable"))
