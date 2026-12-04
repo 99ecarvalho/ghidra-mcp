@@ -67,6 +67,7 @@ import com.xebyte.core.EndpointDef;
 import com.xebyte.core.FrontEndProgramProvider;
 import com.xebyte.core.JsonHelper;
 import com.xebyte.core.NamingPolicy;
+import com.xebyte.core.Response;
 import com.xebyte.core.ServerManager;
 
 import ghidra.framework.main.ApplicationLevelPlugin;
@@ -3169,28 +3170,18 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
                 varRenames.put(entry.getKey(), entry.getValue().toString());
             }
             try {
-                String renameResult = batchRenameVariables(address, varRenames, true);
-                // batchRenameVariables returns JSON — pass through key fields
-                boolean renameOk = renameResult != null && renameResult.contains("\"success\": true");
+                Response result = functionService.batchRenameVariables(address, varRenames, true);
+                Map<?, ?> counts = result instanceof Response.Ok ok && ok.data() instanceof Map<?, ?> data
+                    ? data : Map.of();
+                boolean renameOk = Boolean.TRUE.equals(counts.get("success"));
                 sb.append("\"variable_renames\": {\"success\": ").append(renameOk);
-                // Extract counts from JSON response
-                try {
-                    int renamedIdx = renameResult.indexOf("\"variables_renamed\":");
-                    int failedIdx = renameResult.indexOf("\"variables_failed\":");
-                    if (renamedIdx >= 0) {
-                        String countStr = renameResult.substring(renamedIdx + 20).trim();
-                        int end = countStr.indexOf(',');
-                        if (end < 0) end = countStr.indexOf('}');
-                        sb.append(", \"renamed\": ").append(countStr.substring(0, end).trim());
-                    }
-                    if (failedIdx >= 0) {
-                        String countStr = renameResult.substring(failedIdx + 19).trim();
-                        int end = countStr.indexOf(',');
-                        if (end < 0) end = countStr.indexOf('}');
-                        sb.append(", \"failed\": ").append(countStr.substring(0, end).trim());
-                    }
-                } catch (Exception ignored) { }
-                if (!renameOk) errors.add("variable_renames: " + renameResult);
+                if (counts.get("variables_renamed") instanceof Number renamed) {
+                    sb.append(", \"renamed\": ").append(renamed.intValue());
+                }
+                if (counts.get("variables_failed") instanceof Number failed) {
+                    sb.append(", \"failed\": ").append(failed.intValue());
+                }
+                if (!renameOk) errors.add("variable_renames: " + result.toJson());
                 sb.append("}");
             } catch (Exception e) {
                 sb.append("\"variable_renames\": {\"success\": false, \"error\": \"").append(com.xebyte.core.ServiceUtils.escapeJson(e.getMessage())).append("\"}");
@@ -3357,13 +3348,6 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
 
         result.append("}");
         return result.toString();
-    }
-
-    /**
-     * NEW v1.6.0: Batch rename variables with partial success reporting and fallback
-     */
-    private String batchRenameVariables(String functionAddress, Map<String, String> variableRenames, boolean forceIndividual) {
-        return functionService.batchRenameVariables(functionAddress, variableRenames, forceIndividual).toJson();
     }
 
     /**

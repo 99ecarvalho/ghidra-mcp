@@ -261,6 +261,7 @@ public class SymbolLabelService {
         final AtomicInteger skipCount = new AtomicInteger(0);
         final AtomicInteger errorCount = new AtomicInteger(0);
         final List<String> errors = new ArrayList<>();
+        final List<String> warnings = new ArrayList<>();
 
         try {
             SwingUtilities.invokeAndWait(() -> {
@@ -309,8 +310,7 @@ public class SymbolLabelService {
                             if (newSymbol != null) {
                                 successCount.incrementAndGet();
                                 // Validate label naming convention
-                                List<String> lw = NamingConventions.validateLabelName(labelName);
-                                if (!lw.isEmpty()) errors.addAll(lw);  // Surface as errors for visibility
+                                warnings.addAll(NamingConventions.validateLabelName(labelName));
                             } else {
                                 errors.add("Failed to create label '" + labelName + "' at " + addressStr);
                                 errorCount.incrementAndGet();
@@ -335,13 +335,16 @@ public class SymbolLabelService {
         }
 
         Map<String, Object> result = JsonHelper.mapOf(
-                "success", true,
+                "success", errors.isEmpty(),
                 "labels_created", successCount.get(),
                 "labels_skipped", skipCount.get(),
                 "labels_failed", errorCount.get()
         );
         if (!errors.isEmpty()) {
             result.put("errors", errors);
+        }
+        if (!warnings.isEmpty()) {
+            result.put("warnings", warnings);
         }
         return Response.ok(result);
     }

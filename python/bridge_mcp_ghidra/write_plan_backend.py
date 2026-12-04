@@ -111,6 +111,8 @@ class PinnedBackend:
         result = self.request("POST", endpoint, body, query)
         if _partial_failure(result):
             raise BackendError("Operation contains failed/partial entries; review before publication", result)
+        if result.get("success") is not True and result.get("status") != "success":
+            raise BackendError("Operation did not confirm success; write outcome is uncertain", result)
         return result
 
     def status(self, path):
@@ -132,6 +134,7 @@ def _partial_failure(value):
         return True
     if str(value.get("status", "")).lower() in ("failed", "error", "partial", "failure"):
         return True
-    if any(value.get(key) for key in ("errors", "failed", "failed_count", "error_count")):
+    if any(value.get(key) for key in ("errors", "failed", "failed_count", "error_count",
+                                      "variables_failed", "labels_failed")):
         return True
     return any(_partial_failure(item) for item in value.values())

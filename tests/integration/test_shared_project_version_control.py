@@ -258,6 +258,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.assertEqual(self.call("a", "/get_write_batch_status")["state"], "idle")
         self.load("b", "/Delta")
         self.assertIn("GetPlannedValue", self.name("b", "Delta"))
+        self.assertIn("int GetPlannedValue(int value)", self.name("b", "Delta"))
 
         stale = self.plan_probe("apply", plan_id=created["stale_plan_id"])
         self.assertFalse(stale["success"], stale)
@@ -267,6 +268,64 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.assertFalse(unchanged["checked_out"], unchanged)
         self.assertIn("GetPlannedValue", self.name("b", "Delta"))
         self.acquire_batch("a")
+
+    def verify_durable_response_contract(self):
+        from bridge_mcp_ghidra.write_plan_backend import ALLOWED_OPERATIONS
+        from durable_datatype_cases import datatype_cases
+        from durable_symbol_comment_cases import symbol_comment_cases
+
+        self.ok(self.checkout("a", "/Contract"))
+        self.load("a", "/Contract")
+        checked = set()
+
+        def check(endpoint, good, bad):
+            with self.subTest(endpoint=endpoint):
+                status, reply = self.call_response("a", "/" + endpoint, good, program="Contract")
+                self.assertIsInstance(reply, dict)
+                self.assertEqual(status, 200, reply)
+                self.assertTrue(reply.get("success") is True or reply.get("status") == "success", reply)
+                self.assertFalse(reply.get("error") or reply.get("errors"), reply)
+                _, reply = self.call_response("a", "/" + endpoint, bad, program="Contract")
+                self.assertIsInstance(reply, dict)
+                self.assertTrue(reply.get("success") is False or reply.get("error"), reply)
+                checked.add(endpoint)
+
+        entry = {"function_address": "1000"}
+        missing = {"function_address": "9999"}
+        check("rename_function",
+              {"oldName": "GetInitialValue", "newName": "GetIntermediateValue"},
+              {"oldName": "GetMissingFunction", "newName": "GetUnusedValue"})
+        check("rename_function_by_address", {**entry, "new_name": "GetContractValue"},
+              {**missing, "new_name": "GetUnusedValue"})
+        check("set_function_prototype", {**entry, "prototype": "int parseOnly(int value)"},
+              {**missing, "prototype": "int parseOnly(int value)"})
+        self.assertIn("int GetContractValue(int value)", self.name("a", "Contract"))
+        check("rename_variable", {**entry, "oldName": "value", "newName": "item"},
+              {**entry, "oldName": "missing", "newName": "unused"})
+        check("rename_variables", {**entry, "variable_renames": {"item": "count"}, "force_individual": True},
+              {**entry, "variable_renames": {"missing": "unused"}, "force_individual": True})
+        check("rename_variables", {**entry, "variable_renames": {"count": "argCount"}},
+              {**entry, "variable_renames": {"missing": "unused"}})
+        check("set_local_variable_type", {**entry, "variableName": "argCount", "newType": "short"},
+              {**missing, "variable_name": "argCount", "new_type": "short"})
+        check("set_parameter_type", {**entry, "parameter_name": "argCount", "new_type": "int"},
+              {**missing, "parameter_name": "argCount", "new_type": "int"})
+        check("set_decompiler_variable_type", {**entry, "variable_name": "argCount", "new_type": "uint"},
+              {**missing, "variable_name": "argCount", "new_type": "uint"})
+        check("set_variables", {**entry, "variables": {"argCount": {"type": "int"}}},
+              {**missing, "variables": {"argCount": {"type": "int"}}})
+        check("create_struct", {"name": "DurableContractClass", "fields": [{"name": "member", "type": "int"}]},
+              {"name": "DurableContractClass", "fields": []})
+        check("set_function_prototype",
+              {**entry, "prototype": "int parseOnly(int argCount)", "calling_convention": "__thiscall"},
+              {**missing, "prototype": "int parseOnly(int argCount)"})
+        check("set_function_this_type", {**entry, "this_type": "DurableContractClass *"},
+              {**entry, "this_type": "int *"})
+        symbol_comment_cases(check)
+        datatype_cases(check)
+        self.assertEqual(checked, ALLOWED_OPERATIONS)
+        self.ok(self.call("a", "/server/version_control/undo_checkout",
+                          {"path": "/Contract", "keep": False}))
 
     def verify_write_batch_fencing(self):
         original = self.tokens["a"]
@@ -322,6 +381,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
 
     def test_two_clients_publish_refresh_undo_and_recover(self):
         self.verify_durable_write_plans()
+        self.verify_durable_response_contract()
         self.verify_write_batch_fencing()
         self.load("a")
         self.load("b")

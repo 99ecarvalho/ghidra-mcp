@@ -49,12 +49,14 @@ def main():
             "program_path": "/Delta",
             "file_id": target["file_id"],
             "base_version": target["local_version"],
-            "notes": ["Observed the synthetic return-only function before proposing its names."],
+            "notes": ["Observed the synthetic function before proposing a name and prototype."],
             "batches": [{"id": "coherent_names", "operations": [
                 {"id": "intermediate", "endpoint": "/rename_function_by_address",
                  "arguments": {"function_address": "1000", "new_name": "GetIntermediateValue"}},
                 {"id": "final", "endpoint": "/rename_function_by_address",
                  "arguments": {"function_address": "1000", "new_name": "GetPlannedValue"}},
+                {"id": "prototype", "endpoint": "/set_function_prototype",
+                 "arguments": {"function_address": "1000", "prototype": "int GetPlannedValue(int value)"}},
             ]}],
         }
         saved = decoded(static_tools.save_write_plan(plan))

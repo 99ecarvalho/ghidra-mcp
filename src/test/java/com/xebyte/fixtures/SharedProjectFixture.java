@@ -14,8 +14,10 @@ import ghidra.framework.remote.User;
 import ghidra.program.database.ProgramDB;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.data.DWordDataType;
 import ghidra.program.model.lang.Language;
 import ghidra.program.model.lang.LanguageID;
+import ghidra.program.model.listing.Data;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.program.util.DefaultLanguageService;
 import ghidra.util.task.TaskMonitor;
@@ -92,6 +94,7 @@ public class SharedProjectFixture {
                     addProgram(adminProject, "Beta");
                     addProgram(adminProject, "Gamma");
                     addProgram(adminProject, "Delta");
+                    addProgram(adminProject, "Contract");
                 } finally {
                     adminProject.close();
                 }
@@ -105,8 +108,9 @@ public class SharedProjectFixture {
     }
 
     private static void addProgram(GhidraProject project, String name) throws Exception {
+        boolean contract = name.equals("Contract");
         Language language = DefaultLanguageService.getLanguageService().getLanguage(
-            new LanguageID("x86:LE:64:default"));
+            new LanguageID(contract ? "x86:LE:32:default" : "x86:LE:64:default"));
         Object consumer = new Object();
         ProgramDB program = new ProgramDB(name, language, language.getDefaultCompilerSpec(), consumer);
         DomainFile file;
@@ -116,7 +120,20 @@ public class SharedProjectFixture {
                 Address entry = program.getAddressFactory().getDefaultAddressSpace().getAddress(0x1000);
                 program.getMemory().createInitializedBlock(
                     "text", entry, 0x100, (byte) 0, TaskMonitor.DUMMY, false);
-                program.getMemory().setByte(entry, (byte) 0xc3);
+                if (contract) {
+                    // Return the first integer parameter so the decompiler retains it.
+                    program.getMemory().setBytes(entry,
+                        new byte[]{(byte) 0x8b, 0x44, 0x24, 0x04, (byte) 0xc3});
+                    Address dataAddress = entry.add(0x1000);
+                    program.getMemory().createInitializedBlock(
+                        "data", dataAddress, 0x100, (byte) 0, TaskMonitor.DUMMY, false);
+                    Data data = program.getListing().createData(dataAddress, DWordDataType.dataType);
+                    if (data == null) {
+                        throw new IllegalStateException("Could not define synthetic global data");
+                    }
+                } else {
+                    program.getMemory().setByte(entry, (byte) 0xc3);
+                }
                 if (!new DisassembleCommand(entry, null, true).applyTo(program)) {
                     throw new IllegalStateException("Could not disassemble synthetic return");
                 }
