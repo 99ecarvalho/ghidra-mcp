@@ -2753,8 +2753,8 @@ public class FunctionService {
     }
 
     /**
-     * Atomically create, delete and re-bound functions by exact address ranges. The bytes,
-     * instructions and data of the program are never touched, and no flow is followed.
+     * Atomically create, delete and re-bound functions by exact address ranges.
+     * A creation may opt in to bounded disassembly of undefined executable memory.
      */
     @McpTool(path = "/repair_function_boundaries", method = "POST",
              description = "Atomically create, delete or re-bound functions by exact address ranges, in ONE transaction. "
@@ -2765,7 +2765,9 @@ public class FunctionService {
                          + "function; both non-empty re-bounds it, keeping its name, signature, comments and variables. `ranges` "
                          + "must contain the entry, be covered by whole instructions, lie in program memory and overlap no function "
                          + "this request does not repair. Merges and splits are expressed as several operations (e.g. grow one, "
-                         + "delete the other). No bytes, instructions or data change and no code flow is followed. "
+                         + "delete the other). "
+                         + "For creation only, disassemble_missing=true defines undefined executable bytes inside its new body, "
+                         + "without following flow outside it or triggering analysis. No bytes or defined data change. "
                          + "Refusals and failures return success=false with mutation_applied=false once the program is known to be unchanged.",
              category = "function")
     public Response repairFunctionBoundaries(

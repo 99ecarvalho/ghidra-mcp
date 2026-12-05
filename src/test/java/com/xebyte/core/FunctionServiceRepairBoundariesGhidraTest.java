@@ -50,6 +50,12 @@ public class FunctionServiceRepairBoundariesGhidraTest {
         builder = new ProgramBuilder("repair-boundaries", ProgramBuilder._X64, "gcc", this);
         program = builder.getProgram();
         builder.createMemory(".text", "0x1000", 0x100);
+        int setup = program.startTransaction("Executable fixture memory");
+        try {
+            program.getMemory().getBlock(".text").setExecute(true);
+        } finally {
+            program.endTransaction(setup, true);
+        }
         // A 0x1000..0x1004, B 0x1005..0x1009 (NOP x4; RET each), C 0x1010..0x1011 (NOP; RET),
         // D 0x1020..0x1021 and U 0x1030 are instructions without functions, 0x1040 is undefined.
         builder.setBytes("0x1000", "90 90 90 90 c3 90 90 90 90 c3");
@@ -247,6 +253,31 @@ public class FunctionServiceRepairBoundariesGhidraTest {
         assertNull(function("0x1020"));
         assertNull(function("0x1030"));
         assertNull(function("0x1040"));
+    }
+
+    @Test
+    public void preparesOnlyTheReviewedUndefinedBody() throws Exception {
+        // A two-byte short jump outside the body must not define its destination.
+        builder.setBytes("0x1040", "eb 0e");
+        builder.setBytes("0x1050", "c3");
+        Map<String, Object> create = op("0x1040", ranges(), ranges(range("0x1040", "0x1041")));
+        create.put("disassemble_missing", true);
+        Map<String, Object> result = repair(create);
+        assertEquals(result.toString(), Boolean.TRUE, result.get("success"));
+        assertEquals(2, function("0x1040").getBody().getNumAddresses());
+        assertEquals(2, program.getListing().getInstructionAt(builder.addr("0x1040")).getLength());
+        assertNull(program.getListing().getInstructionAt(builder.addr("0x1050")));
+    }
+
+    @Test
+    public void rollsBackPreparedInstructionsIfAnotherCreationFails() throws Exception {
+        Map<String, Object> decoded = op("0x1040", ranges(), ranges(range("0x1040", "0x1041")));
+        decoded.put("disassemble_missing", true);
+        Map<String, Object> invalid = op("0x1020", ranges(), ranges(range("0x1020", "0x1021")));
+        invalid.put("name", "has spaces");
+        assertRefused(repair(decoded, invalid), "operation_failed");
+        assertNull(function("0x1040"));
+        assertNull(program.getListing().getInstructionAt(builder.addr("0x1040")));
     }
 
     @Test
