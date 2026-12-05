@@ -229,18 +229,15 @@ class TestBulkXrefs:
     @pytest.mark.requires_program
     def test_get_bulk_xrefs(self, http_client, sample_address):
         """Test getting xrefs for multiple addresses."""
-        response = http_client.post("/get_bulk_xrefs", data={
-            "addresses": json.dumps([sample_address])
-        })
+        response = http_client.post("/get_bulk_xrefs", json_data={"addresses": [sample_address]})
         assert response.status_code == 200
 
     @pytest.mark.requires_program
     def test_get_bulk_xrefs_empty(self, http_client):
         """Test bulk xrefs with empty list."""
-        response = http_client.post("/get_bulk_xrefs", data={
-            "addresses": "[]"
-        })
+        response = http_client.post("/get_bulk_xrefs", json_data={"addresses": []})
         assert response.status_code == 200
+        assert response.json() == {}
 
 
 class TestGlobalVariables:

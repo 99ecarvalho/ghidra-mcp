@@ -8,7 +8,7 @@ package com.xebyte.core;
  * Err  - error, rendered as {"error": "message"}
  * Text - raw text passthrough (for plain-text/paginated endpoints)
  */
-public sealed interface Response permits Response.Ok, Response.Err, Response.Text {
+public sealed interface Response permits Response.Ok, Response.Err, Response.Text, Response.ReadFailure {
 
     /** Serialize this response to a JSON/text string for HTTP output. */
     String toJson();
@@ -29,6 +29,15 @@ public sealed interface Response permits Response.Ok, Response.Err, Response.Tex
         }
     }
 
+    /** A database read failed; this is never a successful empty result. */
+    record ReadFailure(String message, boolean staleProgramHandle) implements Response {
+        @Override
+        public String toJson() {
+            return JsonHelper.toJson(JsonHelper.mapOf("error", message, "code",
+                staleProgramHandle ? "stale_program_handle" : "database_read_failed"));
+        }
+    }
+
     /** Raw text passthrough (for plain-text, paginated lists, pre-formatted JSON). */
     record Text(String content) implements Response {
         @Override
@@ -40,5 +49,16 @@ public sealed interface Response permits Response.Ok, Response.Err, Response.Tex
     // Factory methods
     static Response ok(Object data) { return new Ok(data); }
     static Response err(String message) { return new Err(message); }
+    static Response readFailure(String message, Throwable cause) {
+        return new ReadFailure(message, causedByStaleObject(cause));
+    }
+
+    static boolean causedByStaleObject(Throwable cause) {
+        for (int depth = 0; cause != null && depth < 16; depth++, cause = cause.getCause()) {
+            if (cause instanceof java.rmi.NoSuchObjectException) return true;
+        }
+        return false;
+    }
+
     static Response text(String content) { return new Text(content); }
 }
