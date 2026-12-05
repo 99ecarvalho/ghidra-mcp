@@ -72,7 +72,7 @@ public class XrefCallGraphService {
 
             return Response.text(ServiceUtils.paginateList(refs, offset, limit));
         } catch (Exception e) {
-            return Response.err("Error getting references to address: " + e.getMessage());
+            return Response.readFailure("Error getting references to address: " + e.getMessage(), e);
         }
     }
 
@@ -1345,58 +1345,65 @@ public class XrefCallGraphService {
         if (pe.hasError()) return pe.error();
         Program program = pe.program();
 
-        try {
-            List<String> addresses = new ArrayList<>();
-
-            // Parse addresses array
-            if (addressesObj instanceof List) {
-                for (Object addr : (List<?>) addressesObj) {
-                    if (addr != null) {
-                        addresses.add(addr.toString());
-                    }
+        List<String> addresses = new ArrayList<>();
+        if (addressesObj instanceof List) {
+            for (Object addr : (List<?>) addressesObj) {
+                if (addr == null) {
+                    return Response.err("Invalid address in addresses: null entry");
                 }
-            } else if (addressesObj instanceof String) {
-                // Handle comma-separated string
-                String[] parts = ((String) addressesObj).split(",");
-                for (String part : parts) {
-                    addresses.add(part.trim());
-                }
+                addresses.add(addr.toString());
             }
+        } else if (addressesObj instanceof String) {
+            // Handle comma-separated string
+            for (String part : ((String) addressesObj).split(",", -1)) {
+                addresses.add(part.trim());
+            }
+        } else {
+            return Response.err("addresses must be an array of addresses or a comma-separated string");
+        }
 
+        // Resolve every address before reading anything, so validation failures
+        // never depend on (or hide behind) partially read results.
+        Map<String, Address> resolved = new LinkedHashMap<>();
+        for (String addrStr : addresses) {
+            Address addr = ServiceUtils.parseAddress(program, addrStr);
+            if (addr == null) {
+                return Response.err("Invalid address '" + addrStr + "': " + ServiceUtils.getLastParseError());
+            }
+            resolved.put(addrStr, addr);
+        }
+
+        String current = null;
+        try {
             ReferenceManager refMgr = program.getReferenceManager();
+            boolean multiSpace = ServiceUtils.getPhysicalSpaceCount(program) > 1;
             Map<String, Object> resultMap = new LinkedHashMap<>();
 
-            for (String addrStr : addresses) {
+            for (Map.Entry<String, Address> entry : resolved.entrySet()) {
+                current = entry.getKey();
                 List<Map<String, Object>> refsList = new ArrayList<>();
+                ReferenceIterator refIter = refMgr.getReferencesTo(entry.getValue());
 
-                try {
-                    Address addr = ServiceUtils.parseAddress(program, addrStr);
-                    if (addr != null) {
-                        ReferenceIterator refIter = refMgr.getReferencesTo(addr);
-
-                        while (refIter.hasNext()) {
-                            Reference ref = refIter.next();
-                            Address fromAddr = ref.getFromAddress();
-                            Map<String, Object> refItem = new LinkedHashMap<>();
-                            refItem.put("from", fromAddr.toString(false));
-                            if (ServiceUtils.getPhysicalSpaceCount(program) > 1) {
-                                refItem.put("from_full", fromAddr.toString());
-                                refItem.put("from_space", fromAddr.getAddressSpace().getName());
-                            }
-                            refItem.put("type", ref.getReferenceType().getName());
-                            refsList.add(refItem);
-                        }
+                while (refIter.hasNext()) {
+                    Reference ref = refIter.next();
+                    Address fromAddr = ref.getFromAddress();
+                    Map<String, Object> refItem = new LinkedHashMap<>();
+                    refItem.put("from", fromAddr.toString(false));
+                    if (multiSpace) {
+                        refItem.put("from_full", fromAddr.toString());
+                        refItem.put("from_space", fromAddr.getAddressSpace().getName());
                     }
-                } catch (Exception e) {
-                    // Address parsing failed, return empty array
+                    refItem.put("type", ref.getReferenceType().getName());
+                    refsList.add(refItem);
                 }
 
-                resultMap.put(addrStr, refsList);
+                resultMap.put(entry.getKey(), refsList);
             }
 
             return Response.ok(resultMap);
         } catch (Exception e) {
-            return Response.err(e.getMessage());
+            String where = current == null ? "" : " for address " + current;
+            return Response.readFailure("Error getting bulk references" + where + ": " + e.getMessage(), e);
         }
     }
 

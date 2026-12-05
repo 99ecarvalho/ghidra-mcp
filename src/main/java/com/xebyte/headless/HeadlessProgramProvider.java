@@ -421,7 +421,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
             DomainFile df = pd.getFile("/" + name);
             if (df == null) return null;
 
-            Program program = (Program) df.getDomainObject(this, true, false, monitor);
+            Program program = openProjectProgram(df, false);
             if (program != null) {
                 openPrograms.put(program.getName(), program);
                 if (currentProgram == null) {
@@ -514,7 +514,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
             if (objectClass == null || !Program.class.isAssignableFrom(objectClass)) {
                 return ProgramLoadResult.failure("Project path is not a Program: " + projectPath);
             }
-            Program program = (Program) domainFile.getDomainObject(this, true, true, monitor);
+            Program program = openProjectProgram(domainFile, true);
             if (program == null) {
                 String serverHint = describeServerBinding(projectData);
                 return ProgramLoadResult.failure(
@@ -541,6 +541,68 @@ public class HeadlessProgramProvider implements ProgramProvider {
             return ProgramLoadResult.failure(
                 "Open failed (" + e.getClass().getSimpleName() + "): " + e.getMessage()
                 + (serverHint.isEmpty() ? "" : ". " + serverHint));
+        }
+    }
+
+    private Program openProjectProgram(DomainFile file, boolean recover) throws Exception {
+        if (project.getProjectData().getRepository() != null && file.isVersioned()
+                && !file.isCheckedOut() && !file.isHijacked() && !file.isLink()) {
+            // DEFAULT_VERSION does not remember which published version its
+            // remote buffer opened. Pin it so a read retry cannot change revisions.
+            int version = file.getVersion();
+            if (version <= 0) throw new IOException("Cannot determine the published Program revision.");
+            return (Program) file.getReadOnlyDomainObject(this, version, monitor);
+        }
+        return (Program) file.getDomainObject(this, true, recover, monitor);
+    }
+
+    /** Called only with exclusive HTTP request admission, after a typed RMI read failure. */
+    synchronized void recoverReadProgram(String name) throws Exception {
+        Program stale = resolveProgram(name);
+        DomainFile opened = stale == null ? null : stale.getDomainFile();
+        if (opened == null || !opened.isReadOnly() || opened.getVersion() <= 0 || project == null) {
+            throw new IOException("Only a pinned read-only Program can be reopened automatically.");
+        }
+        ProjectData data = project.getProjectData();
+        RepositoryAdapter repository = data.getRepository();
+        if (repository == null || !data.getProjectLocator().equals(opened.getProjectLocator())) {
+            throw new IOException("The failed Program is not in the active shared project.");
+        }
+        requireIdleVersionControlProgram(stale);
+        if (stale.isChanged()) {
+            throw new IOException("Unsaved Program changes prevent automatic recovery.");
+        }
+        // The repository can recover independently of already-open DB buffers.
+        // Reopen only the exact file ID and original published revision.
+        repository.connect();
+        DomainFile file = resolveVersionControlFile(opened.getPathname(), false, new LinkedHashMap<>());
+        String identity = opened.getFileID();
+        if (identity == null || !identity.equals(file.getFileID()) || file.isCheckedOut()
+                || file.isChanged() || file.isBusy() || file.canRecover()) {
+            throw new IOException("A changed file identity, checkout, or pending local work prevents recovery.");
+        }
+        Program fresh = (Program) file.getReadOnlyDomainObject(this, opened.getVersion(), monitor);
+        if (fresh == null || fresh == stale) throw new IOException("The original published revision did not reopen.");
+        boolean installed = false;
+        try {
+            requireIdleVersionControlProgram(stale);
+            if (stale.isChanged()) {
+                throw new IOException("Program changed while recovering; local work was preserved.");
+            }
+            String programName = stale.getName();
+            try {
+                stale.release(this);
+            } catch (RuntimeException closeError) {
+                if (!stale.isClosed()) throw closeError;
+                Msg.warn(this, "Discarded an already closed stale Program", closeError);
+            }
+            openPrograms.put(programName, fresh);
+            if (currentProgram == stale) currentProgram = fresh;
+            installed = true;
+            Msg.info(this, "Reopened " + opened.getPathname() + " at published revision " + opened.getVersion()
+                + " after its remote buffer became invalid.");
+        } finally {
+            if (!installed) fresh.release(this);
         }
     }
 
@@ -1254,7 +1316,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
             throw new IOException("Cannot reopen without displacing another open program.");
         }
         // Never delete crash-recovery data as a side effect of recovery/reload.
-        Program program = (Program) file.getDomainObject(this, true, true, monitor);
+        Program program = openProjectProgram(file, true);
         if (program == null) {
             throw new IOException("Project file did not reopen.");
         }
@@ -1297,7 +1359,8 @@ public class HeadlessProgramProvider implements ProgramProvider {
             throws IOException {
         Program program = versionControlProgram(file);
         out.put("file_id", file.getFileID());
-        out.put("local_version", file.getVersion());
+        int readerVersion = program == null ? DomainFile.DEFAULT_VERSION : program.getDomainFile().getVersion();
+        out.put("local_version", !file.isCheckedOut() && readerVersion > 0 ? readerVersion : file.getVersion());
         out.put("checked_out", file.isCheckedOut());
         out.put("checked_out_exclusive", file.isCheckedOutExclusive());
         out.put("modified_since_checkout", file.modifiedSinceCheckout());

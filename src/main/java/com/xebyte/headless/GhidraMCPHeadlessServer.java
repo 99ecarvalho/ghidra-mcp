@@ -22,6 +22,7 @@ import com.xebyte.core.EndpointDef;
 import com.xebyte.core.JsonHelper;
 import com.xebyte.core.NamingPolicy;
 import com.xebyte.core.ProgramProvider;
+import com.xebyte.core.Response;
 import com.xebyte.core.SecurityConfig;
 import com.xebyte.core.ThreadingStrategy;
 import ghidra.GhidraApplicationLayout;
@@ -38,6 +39,7 @@ import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.locks.StampedLock;
 
 /**
  * Headless Ghidra MCP Server.
@@ -77,6 +79,11 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     private WriteCheckpointService writeCheckpointService;
     private final ThreadLocal<WriteBatchManager.Ticket> admittedWrite = new ThreadLocal<>();
     private final ThreadLocal<String> admittedPath = new ThreadLocal<>();
+    private final StampedLock programLifetime = new StampedLock();
+    private final ThreadLocal<Long> requestStamp = new ThreadLocal<>();
+    // Exactly the read endpoints for which the full request can be replayed.
+    private static final Set<String> RECOVERABLE_READS = Set.of(
+        "/get_xrefs_to", "/get_bulk_xrefs", "/list_functions", "/list_functions_enhanced");
 
     // Ghidra server connection manager
     private GhidraServerManager serverManager;
@@ -434,14 +441,30 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                     Map<String, String> query = parseQueryParams(exchange);
                     Map<String, Object> body = "POST".equalsIgnoreCase(exchange.getRequestMethod())
                         ? JsonHelper.parseBody(exchange.getRequestBody()) : Map.of();
-                    sendResponse(exchange, ep.handler().handle(query, body).toJson());
+                    Response response = ep.handler().handle(query, body);
+                    if (response instanceof Response.ReadFailure failure && failure.staleProgramHandle()
+                            && RECOVERABLE_READS.contains(ep.path()) && admittedWrite.get() == null
+                            && !"true".equalsIgnoreCase(query.get("dry_run"))) {
+                        response = recoverAndRead(ep, query, body, failure);
+                    }
+                    if (response instanceof Response.ReadFailure && admittedWrite.get() == null) {
+                        writeResponse(exchange, response.toJson(), 503, "application/json; charset=UTF-8");
+                    } else if (response instanceof Response.Err && "/get_bulk_xrefs".equals(ep.path())) {
+                        writeResponse(exchange, response.toJson(), 400, "application/json; charset=UTF-8");
+                    } else {
+                        sendResponse(exchange, response.toJson());
+                    }
                 } catch (Exception e) {
                     // Uncaught handler failure: log full detail, return generic
                     // (avoid leaking paths/class names to the client).
                     ghidra.util.Msg.error(GhidraMCPHeadlessServer.class,
                         "Unhandled error on " + ep.path(), e);
-                    sendResponse(exchange,
-                        "{\"error\": \"Internal server error. See the Ghidra application log for details.\"}");
+                    String error = JsonHelper.errorJson("Internal server error. See the Ghidra application log.");
+                    if ("/get_bulk_xrefs".equals(ep.path())) {
+                        writeResponse(exchange, error, 503, "application/json; charset=UTF-8");
+                    } else {
+                        sendResponse(exchange, error);
+                    }
                 }
             });
         }
@@ -733,7 +756,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
      */
     private com.sun.net.httpserver.HttpContext safeContext(
             String path, com.sun.net.httpserver.HttpHandler handler) {
-        return server.createContext(path, exchange -> {
+        return server.createContext(path, guardProgramLifetime(path, exchange -> {
             if (!isAuthExempt(path)) {
                 com.xebyte.core.SecurityConfig sec = com.xebyte.core.SecurityConfig.getInstance();
                 // Anti-CSRF / DNS-rebinding guard (no-op once a token is set).
@@ -779,7 +802,44 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                 }
             }
             handleAdmittedRequest(path, exchange, handler, ticket);
-        });
+        }));
+    }
+
+    private com.sun.net.httpserver.HttpHandler guardProgramLifetime(
+            String path, com.sun.net.httpserver.HttpHandler handler) {
+        if (isAuthExempt(path) || "/mcp/schema".equals(path)) return handler;
+        return exchange -> {
+            long stamp = programLifetime.tryReadLock();
+            if (stamp == 0) {
+                writeResponse(exchange, JsonHelper.errorJson("A clean read-only Program is being reopened."),
+                    503, "application/json; charset=UTF-8");
+                return;
+            }
+            requestStamp.set(stamp);
+            try {
+                handler.handle(exchange);
+            } finally {
+                programLifetime.unlock(requestStamp.get());
+                requestStamp.remove();
+            }
+        };
+    }
+
+    private Response recoverAndRead(EndpointDef endpoint, Map<String, String> query,
+            Map<String, Object> body, Response.ReadFailure failure) throws Exception {
+        // Never close a DomainObject held by another request. If any other
+        // operation is running, return the original error, not a queued retry.
+        long exclusive = programLifetime.tryConvertToWriteLock(requestStamp.get());
+        if (exclusive == 0) return failure;
+        requestStamp.set(exclusive);
+        try {
+            programProvider.recoverReadProgram(query.get("program"));
+        } catch (Exception error) {
+            Msg.warn(this, "Could not reopen stale read-only Program", error);
+            return new Response.ReadFailure(failure.message() + " Automatic reopen refused; "
+                + "check the repository and any pending local work.", true);
+        }
+        return endpoint.handler().handle(query, body);
     }
 
     private void handleAdmittedRequest(String path, HttpExchange exchange,
