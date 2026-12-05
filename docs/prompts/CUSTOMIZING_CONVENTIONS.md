@@ -33,6 +33,11 @@ toggled. Headless reads it when it opens or creates the project, including
 on startup with `--project`. Reopen the project to pick up edits; switching
 to an unconfigured project restores the built-in defaults.
 
+Launch headless with `--preserve-struct-field-names` to keep field names
+exactly as supplied for every project in that process. This overrides only
+field auto-prefixing; other project conventions still apply. Headless
+`/health` reports the effective setting as the boolean `struct_field_auto_fix`.
+
 ## Schema
 
 Every field is optional — provide only the sections you want to customize.
