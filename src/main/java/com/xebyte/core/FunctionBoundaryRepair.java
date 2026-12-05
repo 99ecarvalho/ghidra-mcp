@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressRange;
 import ghidra.program.model.address.AddressSet;
@@ -17,6 +18,8 @@ import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.listing.Variable;
 import ghidra.program.model.symbol.SourceType;
+import ghidra.util.exception.CancelledException;
+import ghidra.util.task.TaskMonitor;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -28,7 +31,8 @@ import java.util.Set;
 
 /**
  * Atomic repair of function bodies: create, delete and re-bound functions by exact address ranges,
- * without touching instructions, data or any bytes of the program.
+ * without touching bytes or defined data. Instructions are unchanged unless a creation
+ * explicitly requests bounded disassembly of undefined executable memory.
  *
  * <p>{@link #parse} turns the request into operations before any transaction opens. {@link #apply}
  * must run inside one write transaction: it verifies every operation against the live program
@@ -78,9 +82,10 @@ final class FunctionBoundaryRepair {
         final String expectedName;
         final AddressSet expected;
         final AddressSet replacement;
+        final boolean disassembleMissing;
 
         Operation(int index, Kind kind, String entryText, Address entry, String name,
-                  String expectedName, AddressSet expected, AddressSet replacement) {
+                  String expectedName, AddressSet expected, AddressSet replacement, boolean disassembleMissing) {
             this.index = index;
             this.kind = kind;
             this.entryText = entryText;
@@ -89,6 +94,7 @@ final class FunctionBoundaryRepair {
             this.expectedName = expectedName;
             this.expected = expected;
             this.replacement = replacement;
+            this.disassembleMissing = disassembleMissing;
         }
 
         Refusal refuse(String code, String message) {
@@ -101,7 +107,7 @@ final class FunctionBoundaryRepair {
     // ------------------------------------------------------------------
 
     private static final Set<String> OPERATION_KEYS =
-        Set.of("entry", "name", "expected_name", "expected_ranges", "ranges");
+        Set.of("entry", "name", "expected_name", "expected_ranges", "ranges", "disassemble_missing");
 
     static List<Operation> parse(Program program, String changesJson) {
         if (changesJson == null || changesJson.isBlank()) {
@@ -170,7 +176,14 @@ final class FunctionBoundaryRepair {
         } else {
             kind = Kind.CHANGE;
         }
-        Operation op = new Operation(index, kind, entryText, entry, name, expectedName, expected, replacement);
+        JsonElement disassemble = obj.get("disassemble_missing");
+        if (disassemble != null && (kind != Kind.CREATE || !disassemble.isJsonPrimitive()
+                || !disassemble.getAsJsonPrimitive().isBoolean())) {
+            throw new Refusal("invalid_request", "disassemble_missing must be a boolean on a create operation",
+                index, entryText);
+        }
+        Operation op = new Operation(index, kind, entryText, entry, name, expectedName, expected, replacement,
+            disassemble != null && disassemble.getAsBoolean());
         if (kind != Kind.CREATE && name != null) {
             throw op.refuse("invalid_request",
                 "name is only accepted when creating a function; existing functions keep their name"
@@ -344,7 +357,11 @@ final class FunctionBoundaryRepair {
                 }
             }
             boolean unchanged = op.kind == Kind.CHANGE && op.expected.hasSameAddresses(op.replacement);
-            if (!unchanged) requireWholeInstructions(listing, op);
+            if (!unchanged && !op.disassembleMissing) requireWholeInstructions(listing, op);
+        }
+
+        for (Operation op : ops) {
+            if (op.disassembleMissing) prepareInstructionBody(program, listing, op);
         }
 
         // ---- Mutate. Any failure from here on is thrown as a Refusal for the caller to roll back.
@@ -462,6 +479,29 @@ final class FunctionBoundaryRepair {
 
     private static AddressSet intersect(AddressSetView a, AddressSetView b) {
         return new AddressSet(a.intersect(b));
+    }
+
+    private static void prepareInstructionBody(Program program, Listing listing, Operation op) {
+        try {
+            var undefined = listing.getUndefinedRanges(op.replacement, false, TaskMonitor.DUMMY);
+            if (!undefined.isEmpty()) {
+                if (!program.getMemory().getExecuteSet().contains(undefined)
+                        || !program.getMemory().getLoadedAndInitializedAddressSet().contains(undefined)) {
+                    throw op.refuse("missing_instructions", "undefined bytes are not in initialized executable memory");
+                }
+                // Only undefined bytes can change. The restricted set prevents following
+                // branches outside it; seeding every undefined range also reaches uncalled code.
+                DisassembleCommand disassembly = new DisassembleCommand(undefined, undefined, true);
+                disassembly.enableCodeAnalysis(false);
+                if (!disassembly.applyTo(program, TaskMonitor.DUMMY)
+                        || !undefined.contains(disassembly.getDisassembledAddressSet())) {
+                    throw op.refuse("missing_instructions", "bounded disassembly could not define the selected bytes");
+                }
+            }
+        } catch (CancelledException e) {
+            throw op.refuse("missing_instructions", "bounded disassembly was cancelled");
+        }
+        requireWholeInstructions(listing, op);
     }
 
     /** Every range starts at an instruction, is covered by contiguous instructions and ends with one. */

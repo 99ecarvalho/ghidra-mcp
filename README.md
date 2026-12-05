@@ -1345,6 +1345,10 @@ an empty replacement deletes that entry. Specify `name` for a new function and u
 `expected_name` to bind a changed existing function to its reviewed identity. The
 operation checks the current bodies and refuses overlaps with untouched functions.
 Existing functions kept at their entry retain their metadata. No firmware bytes are changed.
+On a creation only, `disassemble_missing: true` also prepares undefined, initialized
+executable bytes inside the reviewed new body without scheduling analysis. Defined
+data, instructions outside that body and the original bytes are not edited. If
+disassembly or function creation fails, the whole repair is rolled back.
 
 The bridge journal uses private SQLite storage at
 `$XDG_STATE_HOME/ghidra-mcp/write-plans.sqlite3` (default
