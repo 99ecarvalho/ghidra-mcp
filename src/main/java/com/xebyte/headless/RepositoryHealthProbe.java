@@ -38,7 +38,11 @@ final class RepositoryHealthProbe implements AutoCloseable {
         Project project = activeProject.get();
         try {
             RepositoryAdapter repository = project == null ? null : project.getProjectData().getRepository();
-            // isConnected checks a cached handle; folderExists confirms the repository responds.
+            // After a full disconnect the SDK clears its handle, so folderExists
+            // has nothing to recover. Reconnect on this worker, never on HTTP threads.
+            if (repository != null && !repository.isConnected()) {
+                repository.connect();
+            }
             if (repository != null && repository.isConnected() && repository.folderExists("/")) {
                 lastSuccess = new Sample(project, System.nanoTime());
                 return;

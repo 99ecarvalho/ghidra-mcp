@@ -54,6 +54,10 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- A headless shared-project client reconnects in the background after Ghidra
+  drops its repository handle. Recovery does not restart the client, retry
+  mutations, or change existing checkouts.
+
 - Durable-plan write endpoints, including function prototypes and datatype
   writes, return JSON objects with explicit success or failure and diagnostic
   messages. An unconfirmed or partial write still requires review before
