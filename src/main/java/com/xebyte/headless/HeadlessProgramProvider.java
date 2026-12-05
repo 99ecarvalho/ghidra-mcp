@@ -1817,6 +1817,9 @@ public class HeadlessProgramProvider implements ProgramProvider {
             : targetName;
         try {
             DomainFile existing = folder.getFile(chosenName);
+            if (existing != null && overwrite && (existing.isVersioned() || existing.isHijacked())) {
+                return ImportResult.failure("cannot replace a versioned or hijacked Program; import to a new private path.");
+            }
             if (existing != null && !overwrite) {
                 return ImportResult.failure("program already exists at "
                     + folder.getPathname() + "/" + chosenName

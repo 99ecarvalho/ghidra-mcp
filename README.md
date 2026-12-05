@@ -1256,6 +1256,45 @@ responsibility for it. Ending or expiring a lease never publishes, discards,
 or terminates a native Ghidra checkout. Restart invalidates every old token and
 uses the same pending-work recovery gate.
 
+### Exclusive checkout is required before editing a shared Program
+
+A lease alone does not permit an edit to a versioned Program of a server-bound
+project. Every leased route that edits Program contents is refused with HTTP 409
+and `code: checkout_required` (`mutation_applied: false`) **before any transaction
+is opened** unless this project holds an exclusive checkout owned by the repository
+user and the open instance is the writable checkout. The target is judged exactly
+as the tool reads it (`program`, `target` for `merge_program_documentation`, aliases,
+query or body, and the current-Program fallback), a checked-out current Program never
+licenses another named target, and `executeWrite` repeats the check on the Program
+about to be edited. Reads, the lease controls, `checkpoint_write_batch`, checkout,
+undo checkout, check-in, update, save, lifecycle, import/export and private
+(not versioned) Programs, including their analysis, are unaffected.
+`run_ghidra_script` and `run_script_inline` are refused in a server-bound project
+(`script_target_not_isolated`): a script can edit any project file, so no single
+target can be verified. Use a local, non-shared project for scripts. New leased
+routes need the checkout by default; only `WriteBatchPolicy` exempts a route.
+
+For a direct batch, call `begin_write_batch`, then `checkout_program(path, write_token)`
+with the exact absolute project pathname and the current batch token. Confirm the
+returned exclusive checkout ID before editing. Save and check in the program, then
+end the batch. Editing never acquires a checkout implicitly.
+
+**A session that already holds an unpublished edit without a checkout** (accepted by
+an older MCP: checkout then refuses unsaved changes and check-in refuses the missing
+checkout): never restart the MCP, undo a checkout, or discard the Program.
+1. Make no further edits. Run `checkpoint_write_batch` and confirm `success: true`,
+   `deferred: false`; the dirty read-only Program is preserved as a private GZF.
+2. Optionally `export_program` the live Program to a second GZF.
+3. Confirm that the recovery snapshot is present and corresponds to the affected Program.
+   Import it into an isolated local project to inspect it without closing the working copy.
+   If using the same project, close the affected Program only after the snapshot is durable:
+   both copies can have the same internal Program name even at different project paths.
+4. Record the intended changes from the private copy. Close both copies, acquire the
+   exclusive checkout of the original, reload it, and re-apply the intended changes.
+   Save and check in normally. Nothing merges automatically.
+If the snapshot is missing, incomplete or cannot be reopened, stop and inspect the
+lease and pending work; do not discard either copy or publish a guessed recovery.
+
 An admitted operation is allowed to finish; expiry never permits another writer
 to run alongside it. Check `get_write_batch_status` for active operations.
 If an operation is genuinely stuck, operator intervention is required: inspect
@@ -1276,22 +1315,36 @@ For long LLM sessions, separate research from application:
    without a native checkout. Save evidence and proposed edits with
    `save_write_plan`; `get_write_plan` survives bridge restarts without taking a
    Ghidra write lease.
-2. Include the snapshot's `program_path`, `file_id`, and `base_version`, and
-   divide operations into small coherent `batches`. Do not substitute the latest
-   server version for the version actually analyzed.
-3. `apply_write_plan` pins the backend, revalidates identity/version before and
-   after exclusive checkout, and applies only supported same-program annotation,
-   naming, and type operations. Each completed operation is checkpointed; a
-   complete group is checked in and both native and local ownership are released.
+2. Include the snapshot's exact `program_path`, `file_id`, and `base_version`;
+   omit `program` in individual operation arguments so the plan supplies it.
+   Do not substitute the latest server version for the version actually analyzed.
+3. `apply_write_plan` pins the backend, revalidates identity/version before and after
+   exclusive checkout, and checkpoints every successful same-program operation.
+   A complete group is checked in and both native and local ownership are released.
+   For verified upstream names that trip a naming heuristic, use `strict_mode: "warn"`
+   on the affected rename and record the source in the evidence. It does not relax
+   enforcement for any other operation.
 4. The bridge retries explicit lease contention briefly without touching the
    program. If it returns `waiting_for_lease`, call `apply_write_plan` again
    with the same ID. A changed target still requires review, not a silent
    rebase. Cancellation stops waiting or finishes the current safe group;
    there is no process-alive renewal loop.
-5. An uncertain write is never replayed automatically. Inspect the saved results
-   and checkpoint, then use `resolve_write_plan_step` to record an explicitly
-   reviewed disposition before resuming. Partial/uncertain groups are not
-   automatically published or discarded.
+5. Never replay an uncertain write. Inspect the saved result and actual native state,
+   then use `resolve_write_plan_step` to record an explicitly reviewed disposition.
+   A confirmed no-write refusal retains the checkout and checkpointed prefix. To
+   correct its arguments, call `revise_write_plan_step` with the journal revision,
+   the observed checkout/version and checkpoint ID, and the evidence for the change.
+   Resume via `apply_write_plan(recover=true)`; it does not silently rebase or replay
+   the checkpointed prefix.
+
+For function topology, a plan can create or delete an individual function at its entry
+or use `repair_function_boundaries` to split or join related bodies in one transaction.
+Supply `changes` with `entry`, `expected_ranges`, and replacement `ranges`; each range
+has inclusive `start` and `end`. An empty expected body means the entry must be absent;
+an empty replacement deletes that entry. Specify `name` for a new function and use
+`expected_name` to bind a changed existing function to its reviewed identity. The
+operation checks the current bodies and refuses overlaps with untouched functions.
+Existing functions kept at their entry retain their metadata. No firmware bytes are changed.
 
 The bridge journal uses private SQLite storage at
 `$XDG_STATE_HOME/ghidra-mcp/write-plans.sqlite3` (default

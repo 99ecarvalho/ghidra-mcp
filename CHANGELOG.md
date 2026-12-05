@@ -29,6 +29,18 @@ Complete version history for the Ghidra MCP Server project.
   checkout. It is available in the MCP schema; use a separate exclusive checkout
   for later edits.
 
+### Security
+
+- Headless edits to a versioned Program of a server-bound project now require an
+  exclusive checkout owned by the project, enforced before any transaction
+  (HTTP 409 `checkout_required`, `mutation_applied: false`). Previously a valid
+  lease alone accepted the edit in memory, after which checkout refused the unsaved
+  changes and check-in refused the missing checkout. Existing dirty work, checkout,
+  check-in, checkpoint, lease controls, reads and private import/analysis are
+  unchanged; `run_ghidra_script`/`run_script_inline` are refused in shared
+  projects because their target cannot be isolated. See the README recovery steps
+  for sessions that already hold such an edit.
+
 ### Added
 
 - Durable write plans keep research evidence and proposed edits outside Ghidra
@@ -41,6 +53,13 @@ Complete version history for the Ghidra MCP Server project.
   closing or replacing a project refuses to discard work whose checkpoint failed.
 
 ### Fixed
+
+- A headless shared-project client reconnects in the background after Ghidra
+  drops its repository handle. Recovery does not restart the client, retry
+  mutations, or change existing checkouts.
+  Rejected logins back off to a 30-second limit; transient connection failures
+  keep a short retry delay so a long outage does not delay recovery.
+  Health stays unavailable while the repository cannot be reached.
 
 - Durable-plan write endpoints, including function prototypes and datatype
   writes, return JSON objects with explicit success or failure and diagnostic

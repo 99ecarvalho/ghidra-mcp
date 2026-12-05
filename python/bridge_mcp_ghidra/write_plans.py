@@ -4,7 +4,7 @@ import asyncio
 import threading
 
 from . import write_context
-from .write_plan_backend import BackendError, PinnedBackend, safe_result
+from .write_plan_backend import BackendError, PinnedBackend, StepRejected, safe_result
 from .write_plan_store import PlanError, PlanStore, reject_credentials
 
 _LEASE_ATTEMPTS = 8
@@ -16,6 +16,14 @@ _LEASE_CONTENTION_CODES = frozenset({
 
 class _LeaseContended(Exception):
     """An explicit refusal to issue a lease, before any group work."""
+
+
+class StepRejectedError(PlanError):
+    """A step the backend positively refused without writing; never retried."""
+
+    def __init__(self, message, batch_id, step_id):
+        super().__init__(message)
+        self.batch_id, self.step_id = batch_id, step_id
 
 
 def save_write_plan(plan):
@@ -170,6 +178,15 @@ def _group(backend, store, doc, batch, proposal, prepared, recover, cancel):
                         outcome = backend.operation(prepared[op["id"]])
                     except BackendError as exc:
                         step["outcome"] = safe_result(exc.response or {"error": str(exc)})
+                        if isinstance(exc, StepRejected):
+                            # Positively no write: distinguishable, not replayed, and the
+                            # checkpointed prefix stays retained under its checkout.
+                            step.update(state="rejected", revisable="rejected")
+                            store.record(doc)
+                            detail = step["outcome"].get("error") or step["outcome"].get("code") or "no diagnostic"
+                            raise StepRejectedError(
+                                "Step " + op["id"] + " of group " + proposal["id"] + " was refused without any write ("
+                                + str(detail) + "); revise it with revise_write_plan_step", proposal["id"], op["id"]) from exc
                         # An explicit auto-checkpoint failure confirms the write,
                         # but does not claim durability or permission to replay it.
                         if (exc.response.get("mutation_applied") is True
@@ -253,7 +270,13 @@ def _apply(plan_id, recover, cancel, store=None, backend_factory=PinnedBackend):
                 journal["batches"] = {batch["id"]: {"state": "pending", "steps": {
                     op["id"]: {"state": "pending"} for op in batch["operations"]}}
                     for batch in plan["batches"]}
-            for batch in journal["batches"].values():
+            for batch_id, batch in journal["batches"].items():
+                for step_id, step in batch["steps"].items():
+                    if step["state"] == "rejected":
+                        raise StepRejectedError(
+                            "Step " + step_id + " of group " + batch_id + " was refused without any write and is not "
+                            "retried; use revise_write_plan_step (or save a new plan) before recover=true",
+                            batch_id, step_id)
                 if batch.get("lease_release_error") and not batch.get("lease_released"):
                     raise PlanError("Uncertain lease release; explicitly review and resolve $lease")
                 if batch["state"] in ("checkout_started", "release_started", "commit_started"):
@@ -284,6 +307,10 @@ def _apply(plan_id, recover, cancel, store=None, backend_factory=PinnedBackend):
         except _LeaseContended as exc:
             _record(store, doc, state="waiting_for_lease", lease_code=str(exc))
             return {"success": False, "code": "waiting_for_lease", **doc}
+        except StepRejectedError as exc:
+            _record(store, doc, state="step_rejected", error=str(safe_result(str(exc))),
+                    rejected_step={"batch_id": exc.batch_id, "step_id": exc.step_id})
+            return {"success": False, "code": "step_rejected", **doc}
         except Exception as exc:
             diagnostic = str(safe_result(str(exc)))
             _record(store, doc, state="needs_review", error=diagnostic)
@@ -363,12 +390,94 @@ def resolve_write_plan_step(plan_id, batch_id, step_id, disposition, evidence, e
                 raise PlanError("Use applied or not_applied after reviewing actual native state")
             step["state"] = "applied" if disposition == "applied" else "pending"
             step["resolution"] = {"disposition": disposition, "evidence": evidence}
+            step.pop("revisable", None)
+            if disposition == "not_applied":
+                step["revisable"] = "not_applied"
         # The reviewer explicitly establishes the latest durable native state;
         # omission cannot silently accept an intervening unpublished checkpoint.
         if "checkpoint_id" not in evidence:
             raise PlanError("Reviewed checkpoint_id (possibly null) is required")
+        journal.pop("rejected_step", None)
         journal.update(checkpoint_id=evidence["checkpoint_id"], checkpoint_observed=True,
                        state="reviewed")
         batch.setdefault("resolutions", []).append({"step_id": step_id, "disposition": disposition, "evidence": evidence})
         store.record(doc)
+        return {"success": True, **doc}
+
+
+def _revisable_kind(step):
+    kind = step.get("revisable")
+    if kind in ("rejected", "not_applied"):
+        return kind if step["state"] == ("rejected" if kind == "rejected" else "pending") else None
+    # Journals written before the marker existed: a reviewed not_applied step not yet revised.
+    resolution = step.get("resolution") or {}
+    if step["state"] == "pending" and resolution.get("disposition") == "not_applied" and not step.get("revisions"):
+        return "not_applied"
+    return None
+
+
+def revise_write_plan_step(plan_id, batch_id, step_id, arguments, evidence, expected_revision,
+                           backend_factory=PinnedBackend):
+    """Replace the arguments of exactly the first rejected / reviewed-not-applied step.
+
+    Revision-CAS: only the current plan revision may be revised. Endpoint, ids, program_path,
+    file_id and base_version are immutable. Evidence must name the exact retained checkout,
+    repository version and latest checkpoint; the next apply (recover=true) re-verifies all
+    three against the backend. No lease, no write, no replay of uncertain steps.
+    """
+    reject_credentials(arguments)
+    reject_credentials(evidence)
+    if not isinstance(arguments, dict):
+        raise PlanError("arguments must be an object")
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("review"), str) or not evidence["review"].strip():
+        raise PlanError("Explicit nonempty reviewed evidence is required")
+    for key in ("checkpoint_id", "checkout_id", "version"):
+        if key not in evidence:
+            raise PlanError("Reviewed " + key + " is required to revise a step")
+    store = PlanStore()
+    with store.execution(plan_id):
+        doc = store.get(plan_id)
+        if doc["revision"] != expected_revision:
+            raise PlanError("Revision conflict; review the latest execution journal")
+        plan, journal = doc["plan"], doc["journal"]
+        batch = journal.get("batches", {}).get(batch_id)
+        if batch is None or step_id not in batch["steps"]:
+            raise PlanError("Unknown batch_id or step_id")
+        step = batch["steps"][step_id]
+        kind = _revisable_kind(step)
+        if kind is None:
+            raise PlanError("Only a rejected, or reviewed not_applied, step that has not been revised can be revised")
+        if batch["state"] != "checked_out" or batch.get("lease_release_error") or not batch.get("lease_released", True):
+            raise PlanError("Only a retained, lease-free, unpublished group can be revised")
+        order = list(batch["steps"])
+        index = order.index(step_id)
+        if any(batch["steps"][other]["state"] != "checkpointed" for other in order[:index]) or any(
+                batch["steps"][other]["state"] != "pending" for other in order[index + 1:]):
+            raise PlanError("Only the first unfinished step of the retained group can be revised")
+        expected_version = journal.get("expected_version", plan["base_version"])
+        if evidence["checkout_id"] != batch.get("checkout_id") or evidence["checkout_id"] is None:
+            raise PlanError("Reviewed checkout_id does not match the retained checkout")
+        if type(evidence["version"]) is not int or evidence["version"] != expected_version:
+            raise PlanError("Reviewed version does not match the plan's expected repository version")
+        if evidence["checkpoint_id"] != journal.get("checkpoint_id"):
+            raise PlanError("Reviewed checkpoint_id differs from the journal; resolve the intervening checkpoint first")
+        proposal = next(item for item in plan["batches"] if item["id"] == batch_id)
+        op = next(item for item in proposal["operations"] if item["id"] == step_id)
+        # Same pinned-schema validation an apply would run, without any lease or write.
+        backend = backend_factory()
+        if journal.get("target") not in (None, backend.target):
+            raise PlanError("Captured backend target changed; reconnect to the intended backend")
+        backend.validate_operation({**op, "arguments": arguments}, plan["program_path"])
+        step.setdefault("revisions", []).append({
+            "sequence": len(step.get("revisions", [])) + 1, "previous_arguments": op["arguments"],
+            "disposition": kind, "evidence": evidence, "previous_outcome": step.get("outcome"),
+            "plan_revision": doc["revision"]})
+        op["arguments"] = arguments
+        step["state"] = "pending"
+        step.pop("revisable", None)
+        step.pop("outcome", None)
+        journal.pop("error", None)
+        journal.pop("rejected_step", None)
+        journal["state"] = "reviewed"
+        store.revise(doc)
         return {"success": True, **doc}

@@ -79,6 +79,9 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     private WriteCheckpointService writeCheckpointService;
     private final ThreadLocal<WriteBatchManager.Ticket> admittedWrite = new ThreadLocal<>();
     private final ThreadLocal<String> admittedPath = new ThreadLocal<>();
+    private CheckoutGuard checkoutGuard;
+    // Set only while a leased request that edits Program contents is running.
+    private final ThreadLocal<Boolean> checkoutScope = new ThreadLocal<>();
     private final StampedLock programLifetime = new StampedLock();
     private final ThreadLocal<Long> requestStamp = new ThreadLocal<>();
     // Exactly the read endpoints for which the full request can be replayed.
@@ -122,6 +125,10 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         writeBatchManager = new WriteBatchManager(programProvider::inspectPendingWriteWork,
             programProvider::inspectBusyWriteWork);
         writeBatchService = new WriteBatchService(writeBatchManager);
+        checkoutGuard = new CheckoutGuard(programProvider);
+        threadingStrategy.setWriteAdmission(program -> {
+            if (Boolean.TRUE.equals(checkoutScope.get())) checkoutGuard.require(program);
+        });
         writeCheckpointService = new WriteCheckpointService(programProvider);
         writeCheckpointService.setNativeWorkCompletionSupplier(() -> {
             WriteBatchManager.Ticket ticket = admittedWrite.get();
@@ -441,6 +448,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                     Map<String, String> query = parseQueryParams(exchange);
                     Map<String, Object> body = "POST".equalsIgnoreCase(exchange.getRequestMethod())
                         ? JsonHelper.parseBody(exchange.getRequestBody()) : Map.of();
+                    if (rejectMissingCheckout(exchange, scanner, ep, query, body)) return;
                     Response response = ep.handler().handle(query, body);
                     if (response instanceof Response.ReadFailure failure && failure.staleProgramHandle()
                             && RECOVERABLE_READS.contains(ep.path()) && admittedWrite.get() == null
@@ -635,6 +643,8 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
 
         safeContext("/configure_analyzer", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
+            if (refuseWithoutCheckout(exchange, checkoutGuard.inspectRequest(
+                    "/configure_analyzer", params.get("program"), null))) return;
             Boolean enabled = params.containsKey("enabled") ?
                 parseBooleanOrDefault(params.get("enabled"), true) : null;
             sendResponse(exchange, endpointHandler.configureAnalyzer(
@@ -645,6 +655,8 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
 
         safeContext("/batch_set_variable_types", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
+            if (refuseWithoutCheckout(exchange, checkoutGuard.inspectRequest(
+                    "/batch_set_variable_types", params.get("program"), null))) return;
             boolean forceIndividual = parseBooleanOrDefault(params.get("forceIndividual"), false);
             sendResponse(exchange, endpointHandler.batchSetVariableTypes(
                 params.get("functionAddress"), params.get("variableTypes"), forceIndividual, params.get("program")));
@@ -657,6 +669,35 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         });
 
         System.out.println("Registered " + countEndpoints() + " REST API endpoints");
+    }
+
+    /**
+     * Admission for edits to a versioned Program: the target is read exactly as the tool's own
+     * parameter binding reads it, so aliases, body-versus-query source and the current-Program
+     * fallback cannot name a different Program than the one that is checked.
+     * Runs before the handler, so no transaction exists yet.
+     *
+     * @return true when the request was refused and answered
+     */
+    private boolean rejectMissingCheckout(HttpExchange exchange, AnnotationScanner scanner, EndpointDef ep,
+            Map<String, String> query, Map<String, Object> body) throws IOException {
+        if (admittedWrite.get() == null || !WriteBatchPolicy.requiresProgramCheckout(ep.path())) return false;
+        AnnotationScanner.ParamLookup lookup = scanner.findParam(ep.path(), WriteBatchPolicy.targetParameter(ep.path()));
+        String target = lookup == null ? null : lookup.valueFrom(query, body);
+        String dryRunTarget = null;
+        if ("POST".equalsIgnoreCase(ep.method()) && "true".equalsIgnoreCase(query.get("dry_run"))) {
+            // The scanner opens its rolled-back dry-run transaction on query "program" (when the tool
+            // declares one) or on the current Program, whatever the tool itself later selects.
+            dryRunTarget = scanner.findParam(ep.path(), "program") == null ? "" : query.get("program");
+        }
+        return refuseWithoutCheckout(exchange, checkoutGuard.inspectRequest(ep.path(), target, dryRunTarget));
+    }
+
+    private boolean refuseWithoutCheckout(HttpExchange exchange, CheckoutGuard.Violation violation)
+            throws IOException {
+        if (violation == null) return false;
+        sendResponse(exchange, JsonHelper.toJson(violation.toResult()), 409);
+        return true;
     }
 
     private int countEndpoints() {
@@ -847,6 +888,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         if (ticket != null) {
             admittedWrite.set(ticket);
             admittedPath.set(path);
+            if (WriteBatchPolicy.requiresProgramCheckout(path)) checkoutScope.set(Boolean.TRUE);
         }
         try {
             if (ticket != null && WriteBatchPolicy.requiresLifecycleCheckpoint(path)) {
@@ -866,6 +908,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         } finally {
             admittedWrite.remove();
             admittedPath.remove();
+            checkoutScope.remove();
             if (ticket != null) ticket.close();
         }
     }
@@ -881,6 +924,10 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     }
 
     private void sendResponse(HttpExchange exchange, String response) throws IOException {
+        sendResponse(exchange, response, 200);
+    }
+
+    private void sendResponse(HttpExchange exchange, String response, int status) throws IOException {
         WriteBatchManager.Ticket ticket = admittedWrite.get();
         if (ticket != null) {
             Map<String, Object> operationResult = JsonHelper.parseJson(response);
@@ -910,7 +957,11 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                 && !programs.isEmpty();
             if (succeeded && (!explicitCheckpoint || savedWork)) ticket.complete();
         }
-        writeResponse(exchange, response);
+        if (status == 200) {
+            writeResponse(exchange, response);
+        } else {
+            writeResponse(exchange, response, status, "application/json; charset=UTF-8");
+        }
     }
 
     private Map<String, Object> checkpointWork(String operation) {

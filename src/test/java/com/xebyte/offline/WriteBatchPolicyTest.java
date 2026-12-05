@@ -68,4 +68,54 @@ public class WriteBatchPolicyTest extends TestCase {
         assertTrue(WriteBatchPolicy.requiresLease("/renew_write_batch?write_token=anything"));
         assertTrue(WriteBatchPolicy.requiresLease("/end_write_batch_alias"));
     }
+
+    public void testEditsToProgramContentNeedAnOwnedCheckout() {
+        for (String path : new String[] {
+                "/set_plate_comment", "/rename_function", "/create_struct", "/run_analysis", "/reanalyze",
+                "/disassemble_bytes", "/configure_analyzer", "/batch_set_variable_types",
+                "/set_program_option", "/set_image_base", "/create_memory_block",
+                "/merge_program_documentation", "/apply_function_documentation",
+                "/run_ghidra_script", "/run_script_inline",
+                "/create_function", "/delete_function", "/repair_function_boundaries",
+                // Unlisted and future routes fail closed.
+                "/new_mutating_tool", "/server/new_admin_tool" }) {
+            assertTrue(path, WriteBatchPolicy.requiresProgramCheckout(path));
+        }
+    }
+
+    public void testCheckoutLeaseLifecycleAndPublicationRoutesStayReachable() {
+        for (String path : new String[] {
+                "/server/version_control/checkout", "/server/version_control/checkin",
+                "/server/version_control/undo_checkout", "/server/version_control/add",
+                "/checkin_program", "/update_program", "/checkpoint_write_batch",
+                "/save_program", "/save_all_programs", "/close_program", "/load_program",
+                "/load_program_from_project", "/open_program", "/switch_program", "/import_file",
+                "/import_program", "/export_program", "/archive_project", "/restore_project",
+                "/open_project", "/create_project", "/close_project", "/server/connect" }) {
+            assertFalse(path, WriteBatchPolicy.requiresProgramCheckout(path));
+        }
+    }
+
+    public void testReadsAndLeaseControlsAreNeverCheckoutGuarded() {
+        for (String path : new String[] {
+                "/begin_write_batch", "/renew_write_batch", "/end_write_batch",
+                "/get_write_batch_status", "/decompile_function", "/list_functions",
+                "/get_plate_comment", "/get_xrefs_to", "/get_program_version_control_status" }) {
+            assertFalse(path, WriteBatchPolicy.requiresProgramCheckout(path));
+        }
+    }
+
+    public void testEveryCheckoutExemptionIsLeasedSoItStaysAuditable() {
+        // An exemption only exists for routes that already need a lease.
+        for (String path : new String[] {"/server/version_control/checkout", "/checkpoint_write_batch"}) {
+            assertTrue(path, WriteBatchPolicy.requiresLease(path));
+        }
+    }
+
+    public void testMergeNamesItsTargetAndHasNoCurrentProgramFallback() {
+        assertEquals("target", WriteBatchPolicy.targetParameter("/merge_program_documentation"));
+        assertFalse(WriteBatchPolicy.fallsBackToCurrentProgram("/merge_program_documentation"));
+        assertEquals("program", WriteBatchPolicy.targetParameter("/rename_function"));
+        assertTrue(WriteBatchPolicy.fallsBackToCurrentProgram("/rename_function"));
+    }
 }

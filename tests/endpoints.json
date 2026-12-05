@@ -1,7 +1,7 @@
 {
   "version": "6.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 280,
+  "total_endpoints": 281,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -2350,6 +2350,16 @@
         "ttl_seconds"
       ],
       "description": "Adjust the inactivity allowance for 1..300 seconds from real protected progress. Idle renewals do not extend ownership; expired tokens cannot be renewed."
+    },
+    {
+      "path": "/repair_function_boundaries",
+      "method": "POST",
+      "category": "function",
+      "params": [
+        "changes",
+        "program"
+      ],
+      "description": "Atomically create, delete or reshape functions after verifying their exact expected address ranges."
     },
     {
       "path": "/resize_struct",

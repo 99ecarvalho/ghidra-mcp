@@ -53,6 +53,8 @@ class FakeHTTP:
         self.yield_requested = False
         self.clock = 0
         self.on_begin = None
+        self.reject_names = set()
+        self.write_bodies = []
 
     def status(self):
         return {"success": True, "file_id": self.file_id, "local_version": self.version,
@@ -68,7 +70,11 @@ class FakeHTTP:
         tools += [{"path": "/rename_function_by_address", "method": "POST", "params": [
             {"name": "program", "source": "query", "type": "string"},
             {"name": "address", "source": "body", "required": True},
-            {"name": "new_name", "source": "body", "required": True}]}]
+            {"name": "new_name", "source": "body", "required": True},
+            {"name": "strict_mode", "source": "body", "type": "string"}]}]
+        tools += [{"path": "/repair_function_boundaries", "method": "POST", "params": [
+            {"name": "program", "source": "query", "type": "string"},
+            {"name": "changes", "source": "body", "type": "string", "required": True}]}]
         return {"tools": tools}
 
     def __call__(self, target, method, endpoint, params=None, json_data=None, timeout=30):
@@ -104,10 +110,15 @@ class FakeHTTP:
             elif endpoint == "/load_program_from_project":
                 assert json_data == {"path": "/Delta"}
                 result = {"success": True, "program": "Delta"}
-            elif endpoint == "/rename_function_by_address":
+            elif endpoint in ("/rename_function_by_address", "/repair_function_boundaries"):
                 assert params == {"program": "Delta"}
                 assert "program" not in json_data
                 assert self.checkout == 123
+                self.write_bodies.append(copy.deepcopy(json_data))
+                if (endpoint == "/rename_function_by_address" and json_data["new_name"] in self.reject_names
+                        and json_data.get("strict_mode") != "warn"):
+                    return json.dumps({"success": False, "mutation_applied": False,
+                                       "error": "Naming convention rejected " + json_data["new_name"]}), 400
                 self.writes += 1
                 self.modified = True
                 # A protected mutation saves automatically before its response.
@@ -117,7 +128,7 @@ class FakeHTTP:
                 if self.fail_operation_response:
                     self.fail_operation_response = False
                     raise ConnectionError("Lost response containing " + self.token)
-                result = {"success": True, "address": json_data["address"]}
+                result = {"success": True, "address": json_data.get("address")}
                 if self.partial_response:
                     result["results"] = [{"success": False, "error": "partial entry"}]
             elif endpoint == "/checkpoint_write_batch":
@@ -662,3 +673,256 @@ def test_research_notes_can_update_without_rewriting_started_execution(environme
     update["batches"][0]["operations"][0]["arguments"]["new_name"] = "DifferentIntent"
     with pytest.raises(PlanError, match="immutable"):
         write_plans.save_write_plan(update)
+
+
+def rejected_plan(**kwargs):
+    plan = proposal()
+    plan["batches"][0]["operations"][1]["arguments"]["new_name"] = "bad_name"
+    return write_plans.save_write_plan(plan)["plan_id"]
+
+
+def reject_second_step(environment):
+    environment.reject_names = {"bad_name"}
+    plan_id = rejected_plan()
+    result = apply(plan_id)
+    return plan_id, result
+
+
+def review(environment, doc, **overrides):
+    evidence = {"review": "Reviewed the naming refusal and the retained native state",
+                "checkpoint_id": environment.checkpoint_id, "checkout_id": environment.checkout,
+                "version": environment.version}
+    return {**evidence, **overrides}
+
+
+def revise(plan_id, doc, arguments, evidence, step="step-1"):
+    return write_plans.revise_write_plan_step(plan_id, "group-0", step, arguments, evidence, doc["revision"])
+
+
+def test_new_function_boundary_writes_are_allowlisted_and_routed_by_canonical_path(environment):
+    from bridge_mcp_ghidra.write_plan_backend import ALLOWED_OPERATIONS
+    assert {"create_function", "delete_function", "repair_function_boundaries"} <= ALLOWED_OPERATIONS
+    plan = proposal()
+    changes = [{"entry": "00401000", "expected_ranges": [], "ranges": [{"start": "00401000", "end": "0040100f"}],
+                "name": "Created"}]
+    plan["batches"][0]["operations"] = [
+        {"id": "repair", "endpoint": "/repair_function_boundaries", "arguments": {"changes": changes}}]
+    assert apply(write_plans.save_write_plan(plan)["plan_id"])["success"]
+    assert environment.write_bodies == [{"changes": changes}]
+
+
+@pytest.mark.parametrize("selector,ok", [(None, True), ("", True), ("/Delta", True),
+                                         ("/Other", False), ("Delta", False)])
+def test_program_selector_is_canonical_path_or_diagnosed(environment, selector, ok):
+    plan = proposal()
+    if selector is not None:
+        plan["batches"][0]["operations"][0]["arguments"]["program"] = selector
+    result = apply(write_plans.save_write_plan(plan)["plan_id"])
+    assert result["success"] is ok
+    if not ok:
+        error = result["journal"]["error"]
+        assert '"/Delta"' in error and "omit 'program'" in error
+        assert "/begin_write_batch" not in environment.endpoints() and environment.writes == 0
+
+
+def test_strict_mode_is_per_step_and_only_known_values(environment):
+    plan = proposal()
+    plan["batches"][0]["operations"][0]["arguments"]["strict_mode"] = "warn"
+    assert apply(write_plans.save_write_plan(plan)["plan_id"])["success"]
+    assert [body.get("strict_mode") for body in environment.write_bodies] == ["warn", None]
+    plan["batches"][0]["operations"][1]["arguments"]["strict_mode"] = "loose"
+    result = apply(write_plans.save_write_plan(plan)["plan_id"])
+    assert "strict_mode" in result["journal"]["error"] and len(environment.write_bodies) == 2
+
+
+def test_known_no_write_refusal_is_recorded_once_and_prefix_is_retained(environment):
+    plan_id, result = reject_second_step(environment)
+    assert result["code"] == "step_rejected" and not result["success"]
+    steps = result["journal"]["batches"]["group-0"]["steps"]
+    assert steps["step-0"]["state"] == "checkpointed" and steps["step-1"]["state"] == "rejected"
+    assert steps["step-1"]["outcome"]["mutation_applied"] is False
+    assert result["journal"]["rejected_step"] == {"batch_id": "group-0", "step_id": "step-1"}
+    assert environment.writes == 1 and environment.commits == 0
+    assert environment.checkout == 123 and not environment.active
+    assert len(environment.write_bodies) == 2
+    for recover in (False, True):
+        again = apply(plan_id, recover=recover)
+        assert again["code"] == "step_rejected"
+    assert len(environment.write_bodies) == 2 and environment.commits == 0
+    assert environment.token not in json.dumps(result)
+
+
+@pytest.mark.parametrize("response", [
+    {"success": False, "error": "generic failure"},
+    {"success": False, "mutation_applied": False, "mutation_may_have_applied": True},
+    {"success": False, "mutation_applied": None, "error": "unknown"},
+    {"success": False, "results": [{"mutation_applied": False}]},
+])
+def test_only_positive_mutation_applied_false_is_a_rejection(environment, monkeypatch, response):
+    original = environment.__call__
+    def refuse(target, method, endpoint, **kwargs):
+        text, status = original(target, method, endpoint, **kwargs)
+        return (json.dumps(response), 500) if endpoint == "/rename_function_by_address" else (text, status)
+    monkeypatch.setattr(transport, "tcp_request", refuse)
+    plan_id = save()
+    result = apply(plan_id)
+    assert result["code"] == "needs_review"
+    assert result["journal"]["batches"]["group-0"]["steps"]["step-0"]["state"] == "started"
+    doc = PlanStore().get(plan_id)
+    monkeypatch.setattr(transport, "tcp_request", original)
+    with pytest.raises(PlanError, match="rejected, or reviewed not_applied"):
+        revise(plan_id, doc, {"address": "00401000", "new_name": "Other"}, review(environment, doc), step="step-0")
+
+
+def test_rejected_step_is_revised_exactly_once_and_continues_without_replay(environment):
+    plan_id, result = reject_second_step(environment)
+    doc = PlanStore().get(plan_id)
+    arguments = {"address": "00401001", "new_name": "bad_name", "strict_mode": "warn"}
+    revised = revise(plan_id, doc, arguments, review(environment, doc))
+    step = revised["journal"]["batches"]["group-0"]["steps"]["step-1"]
+    assert revised["revision"] == doc["revision"] + 1 and step["state"] == "pending"
+    assert step["revisions"] == [{
+        "sequence": 1, "previous_arguments": {"address": "00401001", "new_name": "bad_name"},
+        "disposition": "rejected", "evidence": review(environment, doc),
+        "previous_outcome": result["journal"]["batches"]["group-0"]["steps"]["step-1"]["outcome"],
+        "plan_revision": doc["revision"]}]
+    assert revised["plan"]["batches"][0]["operations"][1]["arguments"] == arguments
+    assert revised["plan"]["batches"][0]["operations"][1]["endpoint"] == "/rename_function_by_address"
+    # The revision grants no permission by itself: a new apply needs explicit recovery.
+    assert apply(plan_id)["code"] == "needs_review" and environment.writes == 1
+    final = apply(plan_id, recover=True)
+    assert final["success"], final
+    assert environment.writes == 2 and environment.commits == 1
+    assert [b["new_name"] for b in environment.write_bodies] == ["ReadPacket0", "bad_name", "bad_name"]
+    with pytest.raises(PlanError, match="rejected, or reviewed not_applied"):
+        revise(plan_id, PlanStore().get(plan_id), arguments, review(environment, doc))
+
+
+def test_revision_is_a_cas_and_requires_exact_reviewed_state(environment):
+    plan_id, _ = reject_second_step(environment)
+    doc = PlanStore().get(plan_id)
+    good = {"address": "00401001", "new_name": "Fixed"}
+    with pytest.raises(PlanError, match="Revision conflict"):
+        write_plans.revise_write_plan_step(plan_id, "group-0", "step-1", good, review(environment, doc), doc["revision"] - 1)
+    for overrides, message in [({"checkout_id": 999}, "checkout_id"), ({"version": 8}, "version"),
+                               ({"checkpoint_id": "someone-else"}, "checkpoint_id"), ({"review": " "}, "reviewed evidence")]:
+        with pytest.raises(PlanError, match=message):
+            revise(plan_id, doc, good, review(environment, doc, **overrides))
+    evidence = review(environment, doc)
+    del evidence["checkout_id"]
+    with pytest.raises(PlanError, match="checkout_id"):
+        revise(plan_id, doc, good, evidence)
+    with pytest.raises(PlanError, match="Credentials"):
+        revise(plan_id, doc, {**good, "write_token": "x"}, review(environment, doc))
+    with pytest.raises(PlanError, match="Unknown operation arguments"):
+        revise(plan_id, doc, {**good, "surprise": 1}, review(environment, doc))
+    with pytest.raises(PlanError, match="rejected, or reviewed not_applied"):
+        revise(plan_id, doc, good, review(environment, doc), step="step-0")
+    assert PlanStore().get(plan_id) == doc
+
+
+def test_revised_plan_refuses_changed_checkout_version_or_intervening_checkpoint(environment):
+    for change in ("checkout", "version", "checkpoint"):
+        environment.__init__()
+        plan_id, _ = reject_second_step(environment)
+        doc = PlanStore().get(plan_id)
+        revise(plan_id, doc, {"address": "00401001", "new_name": "Fixed"}, review(environment, doc))
+        writes = environment.writes
+        if change == "checkout":
+            environment.checkout = 777
+        elif change == "version":
+            environment.version = 8
+        else:
+            environment.checkpoint_id = "someone-elses-unpublished-work"
+        result = apply(plan_id, recover=True)
+        assert result["code"] == "needs_review", change
+        assert environment.writes == writes and environment.commits == 0 and not environment.active
+        assert result["journal"]["batches"]["group-0"]["steps"]["step-1"]["state"] == "pending"
+
+
+def test_reviewed_not_applied_step_can_be_revised_once_but_never_earlier_steps(environment):
+    plan_id = save()
+    environment.fail_operation_response = True
+    result = apply(plan_id)
+    environment.writes, environment.modified = 0, False
+    environment.checkpoint_id = "reviewed-rollback"
+    resolved = write_plans.resolve_write_plan_step(plan_id, "group-0", "step-0", "not_applied", {
+        "review": "Verified rollback", "checkpoint_id": "reviewed-rollback"}, result["revision"])
+    arguments = {"address": "00401000", "new_name": "Reviewed"}
+    with pytest.raises(PlanError, match="rejected, or reviewed not_applied"):
+        revise(plan_id, resolved, arguments, review(environment, resolved), step="step-1")
+    revised = revise(plan_id, resolved, arguments, review(environment, resolved), step="step-0")
+    assert revised["journal"]["batches"]["group-0"]["steps"]["step-0"]["revisions"][0]["disposition"] == "not_applied"
+    assert apply(plan_id, recover=True)["success"]
+    assert [b["new_name"] for b in environment.write_bodies] == ["ReadPacket0", "Reviewed", "ReadPacket1"]
+    with pytest.raises(PlanError, match="rejected, or reviewed not_applied"):
+        revise(plan_id, PlanStore().get(plan_id), arguments, review(environment, resolved), step="step-0")
+
+
+def test_checkpointed_or_applied_steps_are_never_revisable(environment):
+    environment.fail_checkpoint = True
+    plan_id = save()
+    result = apply(plan_id)
+    assert result["journal"]["batches"]["group-0"]["steps"]["step-0"]["state"] == "applied"
+    with pytest.raises(PlanError, match="rejected, or reviewed not_applied"):
+        revise(plan_id, result, {"address": "00401000", "new_name": "Replay"},
+               review(environment, result), step="step-0")
+
+
+def test_checkout_program_requires_an_explicit_token_and_exact_path(environment):
+    for path, token in [("/Delta", ""), ("Delta", "tok"), ("/a,b", "tok"), ('/a"b', "tok")]:
+        reply = json.loads(static_tools.checkout_program(path, token))
+        assert reply["success"] is False and not environment.calls
+
+
+def test_checkout_program_sends_token_header_over_real_http_and_returns_identity(monkeypatch):
+    import http.server
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            reply = json.dumps({"tools": [{"path": "/begin_write_batch", "method": "POST"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append((self.path, json.loads(body), self.headers.get("X-Ghidra-Write-Token")))
+            reply = json.dumps({"success": True, "status": "checked_out", "file_id": "file-delta",
+                                "checkout_id": 55, "checked_out_exclusive": True,
+                                "local_version": 7, "server_version": 7, "echo": "lease-secret"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(state, "_transport_mode", "tcp")
+    monkeypatch.setattr(state, "_active_tcp", "http://127.0.0.1:%d" % server.server_port)
+    monkeypatch.setattr(state, "_active_socket", None)
+    monkeypatch.setattr(transport, "_schema_target", None)
+    monkeypatch.setattr(transport, "_write_batches_supported", False)
+    try:
+        assert transport.do_request("GET", "/mcp/schema")[1] == 200  # as after connect_instance
+        reply = json.loads(static_tools.checkout_program("/Main/Delta", "lease-secret"))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen == [("/server/version_control/checkout", {"path": "/Main/Delta"}, "lease-secret")]
+    assert reply["checkout"] == {"path": "/Main/Delta", "file_id": "file-delta", "checkout_id": 55,
+                                 "local_version": 7, "server_version": 7}
+    assert "lease-secret" not in json.dumps(reply) and write_context.current_token() is None
+
+
+def test_checkout_program_flags_an_unidentified_checkout(monkeypatch):
+    monkeypatch.setattr(static_tools.dispatch, "dispatch_post", lambda *a, **k: json.dumps({"success": True}))
+    reply = json.loads(static_tools.checkout_program("/Main/Delta", "tok"))
+    assert reply["success"] is False and reply["checkout_identity_unconfirmed"] and "checkout" not in reply

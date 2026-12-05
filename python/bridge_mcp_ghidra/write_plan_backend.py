@@ -19,6 +19,7 @@ create_struct create_enum create_union create_typedef clone_data_type
 create_array_type create_pointer_type create_function_signature apply_data_type
 modify_struct_field modify_struct_field_type embed_struct_field resize_struct
 set_struct_alignment
+create_function delete_function repair_function_boundaries
 recreate_struct resolve_duplicate_type add_struct_field remove_struct_field
 rename_data_type create_data_type_category move_data_type_to_category
 """.split())
@@ -28,6 +29,27 @@ class BackendError(PlanError):
     def __init__(self, message, response=None):
         super().__init__(message)
         self.response = response or {}
+
+
+class StepRejected(BackendError):
+    """The backend positively reported that the operation changed nothing."""
+
+
+_STRICT_MODES = frozenset({"enforce", "warn", "off"})
+_UNCERTAIN_FLAGS = ("mutation_may_have_applied", "mutation_uncertain", "mutation_possible")
+
+
+def known_no_write(response):
+    """True only for an explicit top-level ``mutation_applied: false`` refusal.
+
+    A generic error, lost response, nested entry flag or any residual
+    possibility of a write is NOT a known no-write and stays uncertain.
+    """
+    return (isinstance(response, dict)
+            and response.get("mutation_applied") is False
+            and response.get("success") is not True
+            and not any(response.get(flag) for flag in _UNCERTAIN_FLAGS)
+            and response.get("code") != "mutation_applied_checkpoint_failed")
 
 
 def safe_result(value):
@@ -88,7 +110,12 @@ class PinnedBackend:
             raise PlanError("Operation cannot explicitly select the exact target program")
         args = dict(op["arguments"])
         if args.get("program") not in (None, "", path):
-            raise PlanError("Cross-program operation rejected")
+            raise PlanError(
+                "Operation program selector " + json.dumps(args["program"]) + " does not match the plan's exact "
+                "program_path " + json.dumps(path) + "; omit 'program' (it is derived from program_path) "
+                "or pass exactly " + json.dumps(path) + ". Cross-program and bare-name selectors are rejected")
+        if "strict_mode" in args and args["strict_mode"] not in _STRICT_MODES:
+            raise PlanError("strict_mode is a per-step naming override: use 'enforce', 'warn' or 'off'")
         args["program"] = path
         if set(args) - params.keys():
             raise PlanError("Unknown operation arguments for " + endpoint)
@@ -109,7 +136,12 @@ class PinnedBackend:
 
     def operation(self, prepared):
         endpoint, body, query = prepared
-        result = self.request("POST", endpoint, body, query)
+        try:
+            result = self.request("POST", endpoint, body, query)
+        except BackendError as exc:
+            if known_no_write(exc.response):
+                raise StepRejected("Operation was refused without any write: " + endpoint, exc.response) from exc
+            raise
         if _partial_failure(result):
             raise BackendError("Operation contains failed/partial entries; review before publication", result)
         if result.get("success") is not True and result.get("status") != "success":

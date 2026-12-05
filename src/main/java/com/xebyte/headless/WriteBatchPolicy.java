@@ -1,5 +1,6 @@
 package com.xebyte.headless;
 
+import java.util.Map;
 import java.util.Set;
 
 /** Reviewed registered routes, never the caller's HTTP method or URI suffix. */
@@ -65,8 +66,58 @@ public final class WriteBatchPolicy {
         "/detect_array_bounds", "/get_assembly_context", "/get_bulk_xrefs",
         "/get_field_access_context", "/suggest_field_names", "/emulate_function", "/emulate_hash_batch");
 
+    // Leased routes that never edit an existing Program's contents: lease and checkpoint controls,
+    // lifecycle, import/export, version control itself (checkout must be reachable without one),
+    // project/server administration and debugger control. A leased route NOT listed here is assumed
+    // to edit the Program it selects (or the current one) and needs an owned exclusive checkout when
+    // that Program is versioned in a server-bound project. New routes therefore fail closed.
+    private static final Set<String> CHECKOUT_EXEMPT = Set.of(
+        "/checkpoint_write_batch",
+        "/close_program", "/close_project", "/open_project", "/create_project",
+        "/open_program", "/load_program", "/load_program_from_project",
+        "/import_file", "/import_program", "/export_program", "/switch_program",
+        "/save_program", "/save_all_programs", "/archive_project", "/restore_project",
+        "/archive_ingest_function", "/archive_ingest_program",
+        "/server/version_control/add", "/server/version_control/checkin",
+        "/server/version_control/checkout", "/server/version_control/undo_checkout",
+        "/checkin_program", "/update_program",
+        "/create_folder", "/delete_file", "/delete_project", "/move_file", "/move_folder",
+        "/exit_ghidra", "/prompt_policy",
+        "/server/connect", "/server/disconnect", "/server/authenticate", "/server/repository/create",
+        "/server/admin/set_permissions", "/server/admin/terminate_checkout",
+        "/server/admin/terminate_all_checkouts",
+        "/debugger/launch", "/debugger/interrupt", "/debugger/resume", "/debugger/step_into",
+        "/debugger/step_over", "/debugger/step_out", "/debugger/set_breakpoint",
+        "/debugger/remove_breakpoint");
+
+    // Arbitrary scripts can open and edit any project file, so no single target can be checked.
+    private static final Set<String> GENERIC_SCRIPTS = Set.of("/run_ghidra_script", "/run_script_inline");
+
+    // Routes whose edited Program is not named by "program".
+    private static final Map<String, String> TARGET_PARAMETER = Map.of(
+        "/merge_program_documentation", "target");
+
     public static boolean requiresLease(String registeredPath) {
         return !CONTROLS.contains(registeredPath) && !READ_ONLY.contains(registeredPath);
+    }
+
+    /** Leased routes that edit Program contents: an owned exclusive checkout is needed first. */
+    public static boolean requiresProgramCheckout(String registeredPath) {
+        return requiresLease(registeredPath) && !CHECKOUT_EXEMPT.contains(registeredPath);
+    }
+
+    public static boolean isGenericScript(String registeredPath) {
+        return GENERIC_SCRIPTS.contains(registeredPath);
+    }
+
+    /** Name of the parameter that selects the edited Program. */
+    public static String targetParameter(String registeredPath) {
+        return TARGET_PARAMETER.getOrDefault(registeredPath, "program");
+    }
+
+    /** Whether an absent target selects the current Program (every route except the explicit-target ones). */
+    public static boolean fallsBackToCurrentProgram(String registeredPath) {
+        return !TARGET_PARAMETER.containsKey(registeredPath);
     }
 
     public static boolean requiresLifecycleCheckpoint(String registeredPath) {

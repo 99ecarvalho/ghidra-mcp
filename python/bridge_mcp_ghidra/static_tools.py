@@ -14,6 +14,7 @@ from . import write_plans
 from .config import DEFAULT_TCP_URL, STATIC_TOOL_NAMES, logger
 from .server import Context, mcp
 from .validation import validate_server_url
+from .write_plan_store import PlanError, exact_project_path
 
 
 def _plan_result(call, *args) -> str:
@@ -70,6 +71,65 @@ def resolve_write_plan_step(
     """
     return _plan_result(write_plans.resolve_write_plan_step, plan_id, batch_id,
                         step_id, disposition, evidence, expected_revision)
+
+
+@mcp.tool()
+def revise_write_plan_step(
+    plan_id: str, batch_id: str, step_id: str, arguments: dict,
+    evidence: dict, expected_revision: int,
+) -> str:
+    """Replace the arguments of the first step refused without any write.
+
+    Only a step with state "rejected" (the backend positively reported
+    mutation_applied=false), or one explicitly reviewed as not_applied, that is the
+    first unfinished step of a retained group and has not been revised, qualifies. Endpoint, ids,
+    program_path, file_id and base_version never change; the previous arguments,
+    disposition and evidence stay in the step's "revisions" audit. Evidence needs review,
+    checkpoint_id, checkout_id and version matching the journal. No lease and no write;
+    continue with apply_write_plan(recover=true), which re-verifies checkout, version and checkpoint.
+    """
+    return _plan_result(write_plans.revise_write_plan_step, plan_id, batch_id,
+                        step_id, arguments, evidence, expected_revision)
+
+
+@mcp.tool()
+def checkout_program(path: str, write_token: str) -> str:
+    """Take an exclusive native checkout of one exact project file under an active write batch.
+
+    Wraps /server/version_control/checkout. Edits never check out implicitly: call this
+    first with the write_token returned by begin_write_batch, then load the program and
+    edit. Returns the native response plus checkout {path, file_id, checkout_id,
+    local_version, server_version} when an exclusive checkout is confirmed.
+
+    Args:
+        path: Exact absolute project file path, e.g. "/Main/Delta".
+        write_token: The active write-batch capability (never stored or echoed).
+    """
+    try:
+        exact_project_path(path)
+        # The native route reads a flat JSON body and splits it on commas.
+        if any(char in path for char in ',"\\') or not isinstance(write_token, str) or not write_token:
+            raise PlanError("path may not contain commas, quotes or backslashes, and write_token is required")
+    except PlanError as exc:
+        return json.dumps({"success": False, "error": str(exc)})
+    with write_context.use_token(write_token):
+        text = dispatch.dispatch_post("/server/version_control/checkout", {"path": path}, retries=1)
+    text = text.replace(write_token, "[REDACTED]")
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    if isinstance(data, dict) and data.get("success") is True:
+        identity = {"path": path, **{key: data.get(key) for key in (
+            "file_id", "checkout_id", "local_version", "server_version")}}
+        if (data.get("checked_out_exclusive") is not True or identity["file_id"] is None
+                or identity["checkout_id"] is None):
+            data.update(success=False, error="Checkout response did not confirm an exclusive, identified checkout",
+                        checkout_identity_unconfirmed=True)
+        else:
+            data["checkout"] = identity
+        return json.dumps(data)
+    return text
 
 
 @mcp.tool()

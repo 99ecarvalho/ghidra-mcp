@@ -38,6 +38,12 @@ def reject_credentials(value):
             raise PlanError("Credentials and protocol capabilities must not be stored in plans")
 
 
+def exact_project_path(path, label="path"):
+    if not isinstance(path, str) or not path.startswith("/") or any(p in (".", "..", "") for p in path[1:].split("/")):
+        raise PlanError(label + " must be an exact absolute project file path")
+    return path
+
+
 def validate_plan(plan):
     if not isinstance(plan, dict):
         raise PlanError("plan must be an object")
@@ -45,9 +51,7 @@ def validate_plan(plan):
     allowed = {"plan_id", "expected_revision", "owner", "program_path", "file_id", "base_version", "notes", "evidence", "batches"}
     if set(plan) - allowed:
         raise PlanError("Unknown plan fields")
-    path = plan.get("program_path", "")
-    if not isinstance(path, str) or not path.startswith("/") or any(p in (".", "..", "") for p in path[1:].split("/")):
-        raise PlanError("program_path must be an exact absolute project file path")
+    exact_project_path(plan.get("program_path", ""), "program_path")
     if not isinstance(plan.get("file_id"), str) or not plan["file_id"]:
         raise PlanError("An authoritative file_id is required")
     if type(plan.get("base_version")) is not int or plan["base_version"] < 1:
@@ -185,6 +189,17 @@ class PlanStore:
                 revision = 1
             conn.execute("INSERT OR REPLACE INTO plans VALUES (?,?,?,?)", (plan_id, revision, json.dumps(proposal), json.dumps(journal)))
         return self.get(plan_id)
+
+    def revise(self, document):
+        """Compare-and-swap an audited argument revision: proposal AND journal, one revision."""
+        reject_credentials(document)
+        with self.connection() as conn:
+            cursor = conn.execute(
+                "UPDATE plans SET proposal=?, journal=?, revision=revision+1 WHERE id=? AND revision=?",
+                (json.dumps(document["plan"]), json.dumps(document["journal"]), document["plan_id"], document["revision"]))
+            if cursor.rowcount != 1:
+                raise PlanError("Revision conflict while recording revision")
+        document["revision"] += 1
 
     def record(self, document):
         reject_credentials(document)
