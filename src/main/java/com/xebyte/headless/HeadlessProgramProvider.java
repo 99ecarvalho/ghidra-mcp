@@ -15,6 +15,7 @@
  */
 package com.xebyte.headless;
 
+import com.xebyte.core.NamingPolicy;
 import com.xebyte.core.ProgramProvider;
 import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.plugin.core.archive.HeadlessArchiveBridge;
@@ -99,7 +100,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
      */
     public HeadlessProgramProvider(Project project) {
         this();
-        this.project = project;
+        setProject(project);
     }
 
     @Override
@@ -1336,6 +1337,19 @@ public class HeadlessProgramProvider implements ProgramProvider {
      * @param project The project to use
      */
     public void setProject(Project project) {
+        ProjectLocator locator = project == null ? null : project.getProjectLocator();
+        File directory = locator == null ? null : locator.getProjectDir();
+        var policy = NamingPolicy.getInstance().refreshFromProjectRoot(
+            directory == null ? null : directory.toPath());
+        if (policy.loaded()) {
+            Msg.info(this, "Loaded convention config from " + policy.resolvedFrom());
+        } else if (policy.error() != null) {
+            Msg.warn(this, "Convention config not loaded: " + policy.error()
+                + " — using built-in defaults");
+        }
+        for (String warning : policy.warnings()) {
+            Msg.warn(this, "Convention config: " + warning);
+        }
         this.project = project;
     }
 
@@ -1438,7 +1452,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
             ProjectLocator locator = new ProjectLocator(projectDir.getAbsolutePath(), projectName);
             ProjectManager pm = new HeadlessProjectManager();
             ghidraProject = null;
-            project = pm.openProject(locator, /*restoreDefault*/ true, /*resetOwner*/ true);
+            setProject(pm.openProject(locator, /*restoreDefault*/ true, /*resetOwner*/ true));
 
             if (project != null) {
                 Msg.info(this, "Opened project: " + projectName + " from " + projectDir.getAbsolutePath());
@@ -1467,7 +1481,6 @@ public class HeadlessProgramProvider implements ProgramProvider {
                 Msg.warn(this, "Error closing project: " + e.getMessage());
             }
             ghidraProject = null;
-            project = null;
         } else if (project != null) {
             try {
                 closeAllPrograms();
@@ -1476,8 +1489,8 @@ public class HeadlessProgramProvider implements ProgramProvider {
             } catch (Exception e) {
                 Msg.warn(this, "Error closing project: " + e.getMessage());
             }
-            project = null;
         }
+        setProject(null);
     }
 
     /**
@@ -2539,7 +2552,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
                 closeProject();
             }
             ghidraProject = GhidraProject.createProject(parentDir, name, false);
-            project = ghidraProject.getProject();
+            setProject(ghidraProject.getProject());
             Msg.info(this, "Created project: " + name + " in " + parentDir);
             return project != null;
         } catch (Exception e) {

@@ -476,6 +476,90 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.ok(self.call("b", "/open_project", {"path": local}))
         self.denied(self.checkout("b"))
 
+    def test_sparse_structs_and_project_field_naming(self):
+        clients = self.root / "clients"
+        project_a = clients / "a" / "client.gpr"
+        config = project_a.with_suffix(".rep") / ".ghidra-mcp" / "conventions.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps({"hungarian": {"auto_fix_struct_fields": False}}))
+        process = self.processes["a"]
+        process.terminate()
+        process.wait(timeout=15)
+        self.start_client("a")
+
+        program_path = "/Contract"
+        program = program_path[1:]
+
+        def write(endpoint, body):
+            return self.call("a", endpoint, body, program=program)
+
+        def layout(name, role="a"):
+            text = self.call(role, "/get_struct_layout", struct_name=name, program=program)["text"]
+            fields = {}
+            for line in text.splitlines():
+                cells = [cell.strip() for cell in line.split("|")]
+                if len(cells) == 4 and cells[0].isdigit() and cells[3] != "(unnamed)":
+                    fields[cells[3]] = int(cells[0])
+            return fields, text
+
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        sparse = [{"name": "st_mode", "type": "uint", "offset": 0},
+                  {"name": "st_size", "type": "int", "offset": 272}]
+        self.ok(write("/create_struct", {"name": "SparseCreated", "fields": sparse}))
+        self.assertEqual(layout("SparseCreated")[0], {"st_mode": 0, "st_size": 272})
+        self.ok(write("/recreate_struct", {
+            "name": "SparseRecreated", "size": 1844,
+            # Coexist with the string-valued alias used by older clients.
+            "fields": [*sparse, {"name": "st_gid", "type": "uint", "field_offset": "300"}],
+        }))
+        self.ok(write("/add_struct_field", {
+            "struct_name": "SparseRecreated", "field_name": "st_uid",
+            "field_type": "uint", "offset": 28,
+        }))
+        self.ok(write("/modify_struct_field", {
+            "struct_name": "SparseRecreated", "field_name": "st_size", "new_name": "file_size",
+        }))
+        expected = {"st_mode": 0, "st_uid": 28, "file_size": 272, "st_gid": 300}
+        fields, text = layout("SparseRecreated")
+        self.assertEqual(fields, expected)
+        self.assertIn("Size: 1844 bytes", text)
+        for offset in (-1, 3.5, "not-an-offset", 2**31):
+            with self.subTest(offset=offset):
+                failure = self.denied(write("/recreate_struct", {
+                    "name": "SparseRecreated", "force": True,
+                    "fields": [{"name": "bad", "type": "int", "offset": offset}],
+                }))
+                self.assertEqual(failure["error"], "invalid_fields", failure)
+                self.assertEqual(layout("SparseRecreated")[0], expected)
+
+        self.ok(self.call("a", "/checkin_program", {
+            "path": program_path, "comment": "Verify sparse structure metadata",
+            "keep_checked_out": False,
+        }))
+        self.load("b", program_path)
+        self.assertEqual(layout("SparseRecreated", role="b")[0], expected)
+        self.ok(self.call("b", "/close_project", {}))
+
+        # Switch the same headless process to an unconfigured project, then back.
+        # Default prefixing must apply there, without changing the committed names.
+        self.ok(self.call("a", "/open_project", {"path": str(clients / "b" / "client.gpr")}))
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        self.ok(write("/create_struct", {"name": "DefaultNaming",
+                                        "fields": [{"name": "mode_bits", "type": "uint"}]}))
+        self.assertEqual(layout("DefaultNaming")[0], {"dwMode_bits": 0})
+        self.ok(self.call("a", "/server/version_control/undo_checkout",
+                          {"path": program_path, "keep": False}))
+        self.ok(self.call("a", "/open_project", {"path": str(project_a)}))
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        self.ok(write("/create_struct", {"name": "ReopenedNaming",
+                                        "fields": [{"name": "mode_bits", "type": "uint"}]}))
+        self.assertEqual(layout("ReopenedNaming")[0], {"mode_bits": 0})
+        self.ok(self.call("a", "/server/version_control/undo_checkout",
+                          {"path": program_path, "keep": False}))
+
     def test_health_reports_repository_loss_after_server_restart(self):
         original = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
         status, health = self.call_response("a", "/health")

@@ -19,6 +19,7 @@ import ghidra.util.task.ConsoleTaskMonitor;
 
 import javax.swing.SwingUtilities;
 import java.lang.reflect.InvocationTargetException;
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -3200,31 +3201,25 @@ public class DataTypeService {
             return null;
         }
 
-        String name = null;
-        String type = null;
-        int offset = -1;
-
-        try {
-            // Parse key-value pairs while respecting quotes and escapes
-            Map<String, String> keyValues = parseJsonKeyValues(objectJson);
-
-            // Accept common alternative key names for flexibility
-            name = firstOf(keyValues, "name", "field_name", "fieldName", "field");
-            type = firstOf(keyValues, "type", "field_type", "fieldType", "data_type", "dataType");
-            String offsetStr = firstOf(keyValues, "offset", "field_offset", "fieldOffset", "off");
-            if (offsetStr != null) {
-                try {
-                    offset = Integer.parseInt(offsetStr);
-                } catch (NumberFormatException e) {
-                    // Keep offset as -1
+        Map<String, String> keyValues = parseJsonKeyValues(objectJson);
+        String name = firstOf(keyValues, "name", "field_name", "fieldName", "field");
+        String type = firstOf(keyValues, "type", "field_type", "fieldType", "data_type", "dataType");
+        String offsetStr = firstOf(keyValues, "offset", "field_offset", "fieldOffset", "off");
+        int offset = -1; // Only an omitted offset means append.
+        if (offsetStr != null) {
+            try {
+                // The HTTP binder can serialize numbers in a nested fields array as 272.0.
+                // Accept exact integers without truncating fractional or out-of-range values.
+                offset = new BigDecimal(offsetStr.trim()).intValueExact();
+                if (offset < 0) {
+                    throw new ArithmeticException("Negative offset");
                 }
+            } catch (NumberFormatException | ArithmeticException e) {
+                throw new IllegalArgumentException(
+                    "Invalid offset for field '" + name + "': expected a non-negative integer", e);
             }
-
-        } catch (Exception e) {
-            Msg.error(this, "Error parsing JSON object: " + e.getMessage());
         }
 
-        // Apply configured struct-field naming policy.
         if (name != null && type != null) {
             name = NamingConventions.applyStructFieldNamingPolicy(name, type);
         }
