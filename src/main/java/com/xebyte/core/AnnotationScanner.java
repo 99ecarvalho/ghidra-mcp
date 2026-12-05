@@ -39,6 +39,28 @@ public class AnnotationScanner {
     private final List<EndpointDef> endpoints = new ArrayList<>();
     private final List<ToolDescriptor> descriptors = new ArrayList<>();
     private final ProgramProvider programProvider;
+    private final Map<String, Map<String, ParamLookup>> paramLookups = new HashMap<>();
+
+    /** Where a tool reads one declared parameter from, with the names its binding accepts. */
+    public record ParamLookup(List<String> names, ParamSource source) {
+        /**
+         * The value the tool's own binding sees: canonical name first, then aliases,
+         * from the query string or the JSON body exactly as {@link AnnotationScanner} binds it.
+         * Null when the request does not supply the parameter.
+         */
+        public String valueFrom(Map<String, String> query, Map<String, Object> body) {
+            for (String name : names) {
+                if (source == ParamSource.QUERY) {
+                    String value = query.get(name);
+                    if (value != null) return value;
+                } else {
+                    Object value = body.get(name);
+                    if (value != null) return String.valueOf(value);
+                }
+            }
+            return null;
+        }
+    }
 
     /**
      * Scan the given service instances for {@link McpTool}-annotated methods.
@@ -68,6 +90,12 @@ public class AnnotationScanner {
     /** Returns all discovered endpoints. */
     public List<EndpointDef> getEndpoints() {
         return Collections.unmodifiableList(endpoints);
+    }
+
+    /** The declared parameter {@code name} of the tool registered at {@code path}, or null. */
+    public ParamLookup findParam(String path, String name) {
+        Map<String, ParamLookup> params = paramLookups.get(path);
+        return params == null ? null : params.get(name);
     }
 
     /** Returns all tool descriptors (for schema generation). */
@@ -107,6 +135,15 @@ public class AnnotationScanner {
                 ParamBinding[] bindings = buildBindings(method);
                 EndpointDef.EndpointHandler handler = createHandler(service, method, tool, bindings);
                 endpoints.add(new EndpointDef(tool.path(), tool.method(), handler));
+                Map<String, ParamLookup> lookups = new HashMap<>();
+                for (ParamBinding binding : bindings) {
+                    if (binding == null) continue;
+                    List<String> names = new ArrayList<>();
+                    names.add(binding.param.value());
+                    names.addAll(Arrays.asList(binding.aliases));
+                    lookups.put(binding.param.value(), new ParamLookup(names, binding.param.source()));
+                }
+                paramLookups.put(tool.path(), lookups);
                 // Use @McpTool.category if set, otherwise fall back to @McpToolGroup or class name
                 String category = (tool.category() != null && !tool.category().isEmpty())
                     ? tool.category() : groupCategory;

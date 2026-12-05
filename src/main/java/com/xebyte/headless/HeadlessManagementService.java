@@ -337,7 +337,7 @@ public class HeadlessManagementService {
             description = "Import a GZF (Ghidra packed-database) file into the open project. The GZF must already "
                 + "exist on disk at `gzf_path` (typically staged on a shared volume by the orchestrator). Lands at "
                 + "`target_folder/target_name` (defaults: `/` and the GZF basename sans `.gzf`). Set `overwrite=true` "
-                + "to replace an existing program at the destination; otherwise the call fails on collision.",
+                + "to replace an existing private program at the destination; versioned and hijacked files are never replaced.",
             category = "headless")
     public Response importProgram(
             @Param(value = "gzf_path", source = ParamSource.BODY,
@@ -347,7 +347,7 @@ public class HeadlessManagementService {
             @Param(value = "target_name", source = ParamSource.BODY, defaultValue = "",
                 description = "Destination file name in the project. Defaults to the GZF basename sans `.gzf`.") String targetName,
             @Param(value = "overwrite", source = ParamSource.BODY, defaultValue = "false",
-                description = "When true, delete any existing program at the destination before importing.") boolean overwrite) {
+                description = "When true, replace a private program at the destination before importing.") boolean overwrite) {
         if (gzfPath == null || gzfPath.isEmpty()) {
             return Response.err("gzf_path required");
         }

@@ -1256,6 +1256,43 @@ responsibility for it. Ending or expiring a lease never publishes, discards,
 or terminates a native Ghidra checkout. Restart invalidates every old token and
 uses the same pending-work recovery gate.
 
+### Exclusive checkout is required before editing a shared Program
+
+A lease alone does not permit an edit to a versioned Program of a server-bound
+project. Every leased route that edits Program contents is refused with HTTP 409
+and `code: checkout_required` (`mutation_applied: false`) **before any transaction
+is opened** unless this project holds an exclusive checkout owned by the repository
+user and the open instance is the writable checkout. The target is judged exactly
+as the tool reads it (`program`, `target` for `merge_program_documentation`, aliases,
+query or body, and the current-Program fallback), a checked-out current Program never
+licenses another named target, and `executeWrite` repeats the check on the Program
+about to be edited. Reads, the lease controls, `checkpoint_write_batch`, checkout,
+undo checkout, check-in, update, save, lifecycle, import/export and private
+(not versioned) Programs, including their analysis, are unaffected.
+`run_ghidra_script` and `run_script_inline` are refused in a server-bound project
+(`script_target_not_isolated`): a script can edit any project file, so no single
+target can be verified. Use a local, non-shared project for scripts. New leased
+routes need the checkout by default; only `WriteBatchPolicy` exempts a route.
+
+Obtain the edit path with `begin_write_batch`, `/server/version_control/checkout`,
+edit, `save_program`, `/checkin_program`, `end_write_batch`.
+
+**A session that already holds an unpublished edit without a checkout** (accepted by
+an older MCP: checkout then refuses unsaved changes and check-in refuses the missing
+checkout): never restart the MCP, undo a checkout, or discard the Program.
+1. Make no further edits. Run `checkpoint_write_batch` and confirm `success: true`,
+   `deferred: false`; the dirty read-only Program is preserved as a private GZF.
+2. Optionally `export_program` the live Program to a second GZF.
+3. Confirm that the recovery snapshot is present and corresponds to the affected Program.
+   Import it into an isolated local project to inspect it without closing the working copy.
+   If using the same project, close the affected Program only after the snapshot is durable:
+   both copies can have the same internal Program name even at different project paths.
+4. Record the intended changes from the private copy. Close both copies, acquire the
+   exclusive checkout of the original, reload it, and re-apply the intended changes.
+   Save and check in normally. Nothing merges automatically.
+If the snapshot is missing, incomplete or cannot be reopened, stop and inspect the
+lease and pending work; do not discard either copy or publish a guessed recovery.
+
 An admitted operation is allowed to finish; expiry never permits another writer
 to run alongside it. Check `get_write_batch_status` for active operations.
 If an operation is genuinely stuck, operator intervention is required: inspect

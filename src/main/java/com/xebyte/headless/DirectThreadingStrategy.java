@@ -21,6 +21,7 @@ import ghidra.util.Msg;
 
 import java.util.concurrent.Callable;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 /**
  * Headless mode implementation of ThreadingStrategy.
@@ -32,6 +33,15 @@ import java.util.concurrent.locks.ReentrantLock;
 public class DirectThreadingStrategy implements ThreadingStrategy {
 
     private final ReentrantLock globalLock = new ReentrantLock();
+    private volatile Consumer<Program> writeAdmission = program -> { };
+
+    /**
+     * Runs on the calling thread before any write transaction is opened; it throws to refuse.
+     * The edited Program is the one passed to {@code executeWrite}, whatever selector named it.
+     */
+    public void setWriteAdmission(Consumer<Program> admission) {
+        writeAdmission = java.util.Objects.requireNonNull(admission);
+    }
 
     @Override
     public <T> T executeRead(Callable<T> action) throws Exception {
@@ -50,6 +60,7 @@ public class DirectThreadingStrategy implements ThreadingStrategy {
         if (program == null) {
             throw new IllegalArgumentException("Program cannot be null for write operations");
         }
+        writeAdmission.accept(program);
 
         globalLock.lock();
         int tx = -1;
