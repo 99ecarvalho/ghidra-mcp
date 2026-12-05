@@ -1,7 +1,7 @@
 {
   "version": "6.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 279,
+  "total_endpoints": 280,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -2890,6 +2890,17 @@
         "program"
       ],
       "description": "Set a value at an address in a property map. The value is coerced to the map's type (int/long/string); 'void' maps ignore the value and just tag the address. Create the map first with create_property_map. Call save_program to persist."
+    },
+    {
+      "path": "/set_struct_alignment",
+      "method": "POST",
+      "category": "datatype",
+      "params": [
+        "struct_path",
+        "alignment",
+        "program"
+      ],
+      "description": "Set explicit byte alignment on an existing unpacked structure without changing its size or fields."
     },
     {
       "path": "/set_variable_storage",

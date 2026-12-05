@@ -1608,6 +1608,49 @@ public class DataTypeService {
         }
     }
 
+    @McpTool(path = "/set_struct_alignment", method = "POST",
+            description = "Set explicit byte alignment on an existing unpacked structure without changing its size or fields.",
+            category = "datatype")
+    public Response setStructAlignment(
+            @Param(value = "struct_path", source = ParamSource.BODY,
+                   description = "Absolute data type path, including the category.") String structPath,
+            @Param(value = "alignment", source = ParamSource.BODY,
+                   description = "Power-of-two byte alignment that divides the existing size.") int alignment,
+            @Param(value = "program", defaultValue = "") String programName) {
+        if (structPath == null || !structPath.startsWith("/") || structPath.endsWith("/")) {
+            return rejected("invalid_struct_path", "An absolute structure type path is required");
+        }
+        if (alignment <= 0 || Integer.bitCount(alignment) != 1) {
+            return rejected("invalid_alignment", "Alignment must be a positive power of two",
+                    "alignment", alignment);
+        }
+        ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
+        if (pe.hasError()) return pe.error();
+        Program program = pe.program();
+
+        try {
+            return threadingStrategy.executeWrite(program, "Align structure: " + structPath, () -> {
+                if (!(program.getDataTypeManager().getDataType(structPath) instanceof Structure struct)) {
+                    return rejected("struct_not_found", "Structure not found: " + structPath);
+                }
+                int size = struct.getLength();
+                if (struct.isPackingEnabled() || size % alignment != 0) {
+                    return rejected("incompatible_layout", "Aligning in place requires an unpacked structure "
+                            + "whose size is a multiple of the requested alignment",
+                            "size", size, "alignment", alignment);
+                }
+                struct.setExplicitMinimumAlignment(alignment);
+                if (struct.getAlignment() != alignment || struct.getLength() != size) {
+                    throw new IllegalStateException("Ghidra could not preserve the fixed-size aligned layout");
+                }
+                return written("Set explicit alignment for " + structPath,
+                        "struct_path", structPath, "alignment", alignment, "size", size);
+            });
+        } catch (Exception e) {
+            return txError(e, "Error setting structure alignment");
+        }
+    }
+
     /**
      * Replace a structure: remove placeholder or existing type (when allowed), then create with fields.
      * Not a single transaction; the delete and create are committed separately.

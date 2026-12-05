@@ -28,7 +28,7 @@ COVERED = (
     "create_typedef", "clone_data_type", "create_array_type", "create_pointer_type",
     "create_function_signature", "apply_data_type", "add_struct_field",
     "modify_struct_field", "modify_struct_field_type", "embed_struct_field",
-    "resize_struct", "recreate_struct", "resolve_duplicate_type",
+    "resize_struct", "set_struct_alignment", "recreate_struct", "resolve_duplicate_type",
     "remove_struct_field", "rename_data_type", "move_data_type_to_category",
     "set_global",
 )
@@ -120,6 +120,9 @@ def datatype_cases(check):
     check("resize_struct",
           {"name": struct, "new_size": 32},
           {"name": struct, "new_size": 0})
+    check("set_struct_alignment",
+          {"struct_path": "/" + struct, "alignment": 8},
+          {"struct_path": "/" + struct, "alignment": 64})
 
     check("recreate_struct",
           {"name": recreated, "fields": fields, "size": 16},
