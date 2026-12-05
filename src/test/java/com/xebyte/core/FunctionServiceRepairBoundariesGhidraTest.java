@@ -270,6 +270,43 @@ public class FunctionServiceRepairBoundariesGhidraTest {
     }
 
     @Test
+    public void refusesMipsReturnWithoutItsDelaySlot() throws Exception {
+        ProgramBuilder mips = new ProgramBuilder("mips-boundary", "MIPS:LE:32:default", "default", this);
+        try {
+            mips.createMemory(".text", "0x1000", 8);
+            // JR ra with an OR in its delay slot.
+            mips.setBytes("0x1000", "08 00 e0 03 25 10 00 00");
+            ProgramDB target = mips.getProgram();
+            int tx = target.startTransaction("Executable fixture memory");
+            try {
+                target.getMemory().getBlock(".text").setExecute(true);
+            } finally {
+                target.endTransaction(tx, true);
+            }
+            HeadlessProgramProvider provider = new HeadlessProgramProvider();
+            provider.setCurrentProgram(target);
+            FunctionService mipsService = new FunctionService(provider, new DirectThreadingStrategy());
+            var create = op("0x1000", ranges(), ranges(range("0x1000", "0x1003")));
+            create.put("disassemble_missing", true);
+            var gson = new com.google.gson.Gson();
+            assertRefused(JsonHelper.parseJson(mipsService.repairFunctionBoundaries(gson.toJson(List.of(create)), null)
+                .toJson()), "missing_instructions");
+            assertNull(target.getFunctionManager().getFunctionAt(mips.addr("0x1000")));
+            assertNull(target.getListing().getInstructionAt(mips.addr("0x1000")));
+            assertNull(target.getListing().getInstructionAt(mips.addr("0x1004")));
+
+            create = op("0x1000", ranges(), ranges(range("0x1000", "0x1007")));
+            create.put("disassemble_missing", true);
+            var repaired = JsonHelper.parseJson(mipsService.repairFunctionBoundaries(gson.toJson(List.of(create)),
+                null).toJson());
+            assertEquals(repaired.toString(), Boolean.TRUE, repaired.get("success"));
+            assertEquals(8, target.getFunctionManager().getFunctionAt(mips.addr("0x1000")).getBody().getNumAddresses());
+        } finally {
+            mips.dispose();
+        }
+    }
+
+    @Test
     public void rollsBackPreparedInstructionsIfAnotherCreationFails() throws Exception {
         Map<String, Object> decoded = op("0x1040", ranges(), ranges(range("0x1040", "0x1041")));
         decoded.put("disassemble_missing", true);
