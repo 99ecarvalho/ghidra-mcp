@@ -1274,8 +1274,10 @@ undo checkout, check-in, update, save, lifecycle, import/export and private
 target can be verified. Use a local, non-shared project for scripts. New leased
 routes need the checkout by default; only `WriteBatchPolicy` exempts a route.
 
-Obtain the edit path with `begin_write_batch`, `/server/version_control/checkout`,
-edit, `save_program`, `/checkin_program`, `end_write_batch`.
+For a direct batch, call `begin_write_batch`, then `checkout_program(path, write_token)`
+with the exact absolute project pathname and the current batch token. Confirm the
+returned exclusive checkout ID before editing. Save and check in the program, then
+end the batch. Editing never acquires a checkout implicitly.
 
 **A session that already holds an unpublished edit without a checkout** (accepted by
 an older MCP: checkout then refuses unsaved changes and check-in refuses the missing
@@ -1313,22 +1315,36 @@ For long LLM sessions, separate research from application:
    without a native checkout. Save evidence and proposed edits with
    `save_write_plan`; `get_write_plan` survives bridge restarts without taking a
    Ghidra write lease.
-2. Include the snapshot's `program_path`, `file_id`, and `base_version`, and
-   divide operations into small coherent `batches`. Do not substitute the latest
-   server version for the version actually analyzed.
-3. `apply_write_plan` pins the backend, revalidates identity/version before and
-   after exclusive checkout, and applies only supported same-program annotation,
-   naming, and type operations. Each completed operation is checkpointed; a
-   complete group is checked in and both native and local ownership are released.
+2. Include the snapshot's exact `program_path`, `file_id`, and `base_version`;
+   omit `program` in individual operation arguments so the plan supplies it.
+   Do not substitute the latest server version for the version actually analyzed.
+3. `apply_write_plan` pins the backend, revalidates identity/version before and after
+   exclusive checkout, and checkpoints every successful same-program operation.
+   A complete group is checked in and both native and local ownership are released.
+   For verified upstream names that trip a naming heuristic, use `strict_mode: "warn"`
+   on the affected rename and record the source in the evidence. It does not relax
+   enforcement for any other operation.
 4. The bridge retries explicit lease contention briefly without touching the
    program. If it returns `waiting_for_lease`, call `apply_write_plan` again
    with the same ID. A changed target still requires review, not a silent
    rebase. Cancellation stops waiting or finishes the current safe group;
    there is no process-alive renewal loop.
-5. An uncertain write is never replayed automatically. Inspect the saved results
-   and checkpoint, then use `resolve_write_plan_step` to record an explicitly
-   reviewed disposition before resuming. Partial/uncertain groups are not
-   automatically published or discarded.
+5. Never replay an uncertain write. Inspect the saved result and actual native state,
+   then use `resolve_write_plan_step` to record an explicitly reviewed disposition.
+   A confirmed no-write refusal retains the checkout and checkpointed prefix. To
+   correct its arguments, call `revise_write_plan_step` with the journal revision,
+   the observed checkout/version and checkpoint ID, and the evidence for the change.
+   Resume via `apply_write_plan(recover=true)`; it does not silently rebase or replay
+   the checkpointed prefix.
+
+For function topology, a plan can create or delete an individual function at its entry
+or use `repair_function_boundaries` to split or join related bodies in one transaction.
+Supply `changes` with `entry`, `expected_ranges`, and replacement `ranges`; each range
+has inclusive `start` and `end`. An empty expected body means the entry must be absent;
+an empty replacement deletes that entry. Specify `name` for a new function and use
+`expected_name` to bind a changed existing function to its reviewed identity. The
+operation checks the current bodies and refuses overlaps with untouched functions.
+Existing functions kept at their entry retain their metadata. No firmware bytes are changed.
 
 The bridge journal uses private SQLite storage at
 `$XDG_STATE_HOME/ghidra-mcp/write-plans.sqlite3` (default
