@@ -57,6 +57,8 @@ Complete version history for the Ghidra MCP Server project.
 - A headless shared-project client reconnects in the background after Ghidra
   drops its repository handle. Recovery does not restart the client, retry
   mutations, or change existing checkouts.
+  Repeated connection failures lengthen the retry interval to at most 30 seconds;
+  health stays unavailable while credentials are rejected.
 
 - Durable-plan write endpoints, including function prototypes and datatype
   writes, return JSON objects with explicit success or failure and diagnostic
