@@ -16,6 +16,7 @@
 package com.xebyte.headless;
 
 import com.xebyte.core.BinaryComparisonService;
+import com.xebyte.core.NamingPolicy;
 import com.xebyte.core.ProgramProvider;
 import com.xebyte.core.ServiceUtils;
 import com.xebyte.core.ThreadingStrategy;
@@ -143,6 +144,7 @@ public class HeadlessEndpointHandler {
         result.put("status", repository == HeadlessProgramProvider.RepositoryHealth.UNAVAILABLE
             ? "unavailable" : "healthy");
         result.put("repository_status", repository.name().toLowerCase(Locale.ROOT));
+        result.put("struct_field_auto_fix", NamingPolicy.getInstance().shouldAutoFixStructFieldPrefixes());
         result.put("version", VERSION);
         Program program = getProgram(null);
         result.put("program_loaded", program != null);

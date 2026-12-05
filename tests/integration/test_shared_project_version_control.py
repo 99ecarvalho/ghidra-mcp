@@ -94,10 +94,13 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         cls.processes[role] = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
 
     @classmethod
-    def start_client(cls, role, acquire=True):
+    def start_client(cls, role, acquire=True, *, preserve_struct_field_names=False):
         port = {"a": 18201, "b": 18202, "reader": 18203}[role]
-        cls.start(role, "com.xebyte.headless.GhidraMCPHeadlessServer", "--port", str(port), "--bind", "127.0.0.1",
-                  "--project", str(cls.root / "clients" / role / "client.gpr"))
+        launch_args = ["--port", str(port), "--bind", "127.0.0.1",
+                       "--project", str(cls.root / "clients" / role / "client.gpr")]
+        if preserve_struct_field_names:
+            launch_args.append("--preserve-struct-field-names")
+        cls.start(role, "com.xebyte.headless.GhidraMCPHeadlessServer", *launch_args)
         cls.wait_for(lambda: cls.call(role, "/health").get("status") == "healthy", role + " MCP health")
         info = cls.call(role, "/get_project_info")
         if not info.get("project_server_bound"):
@@ -475,6 +478,107 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         local = str(self.root / "clients/local/client.gpr")
         self.ok(self.call("b", "/open_project", {"path": local}))
         self.denied(self.checkout("b"))
+
+    def test_sparse_structs_and_project_field_naming(self):
+        clients = self.root / "clients"
+        project_a = clients / "a" / "client.gpr"
+        config = project_a.with_suffix(".rep") / ".ghidra-mcp" / "conventions.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps({"hungarian": {"auto_fix_struct_fields": False}}))
+        process = self.processes["a"]
+        process.terminate()
+        process.wait(timeout=15)
+        self.start_client("a")
+        self.assertIs(self.call("a", "/health")["struct_field_auto_fix"], False)
+
+        program_path = "/Contract"
+        program = program_path[1:]
+
+        def write(endpoint, body):
+            return self.call("a", endpoint, body, program=program)
+
+        def layout(name, role="a"):
+            text = self.call(role, "/get_struct_layout", struct_name=name, program=program)["text"]
+            fields = {}
+            for line in text.splitlines():
+                cells = [cell.strip() for cell in line.split("|")]
+                if len(cells) == 4 and cells[0].isdigit() and cells[3] != "(unnamed)":
+                    fields[cells[3]] = int(cells[0])
+            return fields, text
+
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        sparse = [{"name": "m_pCallAPI", "type": "void *", "offset": 0},
+                  {"name": "hStack", "type": "void *", "offset": 272}]
+        self.ok(write("/create_struct", {"name": "SparseCreated", "fields": sparse}))
+        self.assertEqual(layout("SparseCreated")[0], {"m_pCallAPI": 0, "hStack": 272})
+        self.ok(write("/recreate_struct", {
+            "name": "SparseRecreated", "size": 1844,
+            # Coexist with the string-valued alias used by older clients.
+            "fields": [*sparse, {"name": "st_gid", "type": "uint", "field_offset": "300"}],
+        }))
+        self.ok(write("/add_struct_field", {
+            "struct_name": "SparseRecreated", "field_name": "m_bManualReset",
+            "field_type": "int", "offset": 28,
+        }))
+        self.ok(write("/modify_struct_field", {
+            "struct_name": "SparseRecreated", "field_name": "hStack", "new_name": "hMutex",
+        }))
+        expected = {"m_pCallAPI": 0, "m_bManualReset": 28, "hMutex": 272, "st_gid": 300}
+        fields, text = layout("SparseRecreated")
+        self.assertEqual(fields, expected)
+        self.assertIn("Size: 1844 bytes", text)
+        for offset in (-1, 3.5, "not-an-offset", 2**31):
+            with self.subTest(offset=offset):
+                failure = self.denied(write("/recreate_struct", {
+                    "name": "SparseRecreated", "force": True,
+                    "fields": [{"name": "bad", "type": "int", "offset": offset}],
+                }))
+                self.assertEqual(failure["error"], "invalid_fields", failure)
+                self.assertEqual(layout("SparseRecreated")[0], expected)
+
+        self.ok(self.call("a", "/checkin_program", {
+            "path": program_path, "comment": "Verify sparse structure metadata",
+            "keep_checked_out": False,
+        }))
+        self.load("b", program_path)
+        self.assertEqual(layout("SparseRecreated", role="b")[0], expected)
+        self.ok(self.call("b", "/close_project", {}))
+
+        # Switch the same headless process to an unconfigured project, then back.
+        # Default prefixing must apply there, without changing the committed names.
+        self.ok(self.call("a", "/open_project", {"path": str(clients / "b" / "client.gpr")}))
+        self.assertIs(self.call("a", "/health")["struct_field_auto_fix"], True)
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        self.ok(write("/create_struct", {"name": "DefaultNaming",
+                                        "fields": [{"name": "mode_bits", "type": "uint"}]}))
+        self.assertEqual(layout("DefaultNaming")[0], {"dwMode_bits": 0})
+        self.ok(self.call("a", "/server/version_control/undo_checkout",
+                          {"path": program_path, "keep": False}))
+        self.ok(self.call("a", "/open_project", {"path": str(project_a)}))
+        self.assertIs(self.call("a", "/health")["struct_field_auto_fix"], False)
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        self.ok(write("/create_struct", {"name": "ReopenedNaming",
+                                        "fields": [{"name": "mode_bits", "type": "uint"}]}))
+        self.assertEqual(layout("ReopenedNaming")[0], {"mode_bits": 0})
+        self.ok(self.call("a", "/server/version_control/undo_checkout",
+                          {"path": program_path, "keep": False}))
+
+        # The launcher override wins even when a workstation opts back into prefixing.
+        config.write_text(json.dumps({"hungarian": {"auto_fix_struct_fields": True}}))
+        process = self.processes["a"]
+        process.terminate()
+        process.wait(timeout=15)
+        self.start_client("a", preserve_struct_field_names=True)
+        self.assertIs(self.call("a", "/health")["struct_field_auto_fix"], False)
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        self.ok(write("/create_struct", {"name": "LauncherNaming", "fields": sparse}))
+        self.assertEqual(layout("LauncherNaming")[0], {"m_pCallAPI": 0, "hStack": 272})
+        self.ok(self.call("a", "/server/version_control/undo_checkout",
+                          {"path": program_path, "keep": False}))
 
     def test_health_reports_repository_loss_after_server_restart(self):
         original = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))

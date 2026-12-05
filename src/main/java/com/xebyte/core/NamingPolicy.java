@@ -26,6 +26,7 @@ public final class NamingPolicy {
 
     private volatile ConventionConfig config;
     private volatile String source;
+    private volatile boolean preserveStructFieldNames;
 
     /**
      * Per-request mode override set by an MCP endpoint that accepts a
@@ -138,6 +139,11 @@ public final class NamingPolicy {
         return this::clearRequestModeOverride;
     }
 
+    /** Set the headless launch override, which takes precedence over project defaults. */
+    public void setPreserveStructFieldNames(boolean preserve) {
+        preserveStructFieldNames = preserve;
+    }
+
     /**
      * Whether write endpoints should rewrite struct field names to match the
      * built-in Hungarian-prefix convention.
@@ -147,7 +153,7 @@ public final class NamingPolicy {
      * agent, including snake_case fields.
      */
     public boolean shouldAutoFixStructFieldPrefixes() {
-        if (!config.isStrict()) return false;
+        if (preserveStructFieldNames || !config.isStrict()) return false;
         return config.hungarian().autoFixStructFields();
     }
 

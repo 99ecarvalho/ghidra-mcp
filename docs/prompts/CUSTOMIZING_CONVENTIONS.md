@@ -16,22 +16,27 @@ section, or replace the entire ruleset.
 | **Project config file** (new) | `<ghidra-project>/.ghidra-mcp/conventions.json` | Per Ghidra project | Your project uses a different convention than the tool's defaults — e.g. snake_case fields, different Hungarian prefixes, no `g_` prefix. |
 | **Per-call override** (new) | `strict_mode` query/body param on rename + global + apply-type endpoints | Per HTTP request | A specific automation needs to bypass enforcement for one call — e.g. propagating names from a trusted source. |
 
-The layers compose: the file is loaded at plugin start, the Tool Option
-overrides just the *mode* (strict vs. off), and a per-call `strict_mode`
-parameter overrides the global setting for the duration of that one
-request.
+The GUI loads the file before applying the Tool Option's mode override.
+The headless server uses the project file directly. On endpoints that
+accept `strict_mode`, that argument overrides the mode for one request.
 
 ## File location
 
 ```
-<your-ghidra-project>/                 ← whatever Project.getProjectDir() returns
+<your-ghidra-project>.rep/
 └── .ghidra-mcp/
     └── conventions.json
 ```
 
-The file is read once at plugin start (and again any time the Tool Option
-is toggled). Missing file = built-in defaults; malformed JSON = built-in
-defaults plus a warning in Ghidra's log.
+The GUI reads the file at plugin start and when the Tool Option is
+toggled. Headless reads it when it opens or creates the project, including
+on startup with `--project`. Reopen the project to pick up edits; switching
+to an unconfigured project restores the built-in defaults.
+
+Launch headless with `--preserve-struct-field-names` to keep field names
+exactly as supplied for every project in that process. This overrides only
+field auto-prefixing; other project conventions still apply. Headless
+`/health` reports the effective setting as the boolean `struct_field_auto_fix`.
 
 ## Schema
 
@@ -141,8 +146,7 @@ uses `snake_case` member names, no `g_` prefix on globals, and a
 }
 ```
 
-Drop that file at `<project>/.ghidra-mcp/conventions.json`, restart
-Ghidra (or hit the Tool Option toggle to force a refresh), and:
+Save the file in the `.rep` directory and reload it as described above:
 
 - `add_struct_field("entry_count", uint32)` keeps the name as
   `entry_count` instead of rewriting to `dwEntry_count`.
@@ -198,9 +202,10 @@ Content-Type: application/json
 
 ## Troubleshooting
 
-- *Convention file not picked up* — confirm it sits at `<ghidra-project
-  directory>/.ghidra-mcp/conventions.json`, not under the binary's
-  folder. Toggle the Tool Option off/on to force a reload.
+- *Convention file not picked up* — confirm it sits at
+  `<project>.rep/.ghidra-mcp/conventions.json`, not alongside the `.gpr`
+  or under the binary's folder. Toggle the GUI Tool Option or reopen the
+  project in headless to reload it.
 - *Warnings about `verb_tier_overrides`* — tier values must be 1, 2, or
   3. Out-of-range entries are dropped with a warning in Ghidra's log.
 - *Plate-comment validation refuses to turn off* — check that you wrote

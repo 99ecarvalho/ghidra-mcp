@@ -20,6 +20,7 @@ import com.sun.net.httpserver.HttpServer;
 import com.xebyte.core.AnnotationScanner;
 import com.xebyte.core.EndpointDef;
 import com.xebyte.core.JsonHelper;
+import com.xebyte.core.NamingPolicy;
 import com.xebyte.core.ProgramProvider;
 import com.xebyte.core.SecurityConfig;
 import com.xebyte.core.ThreadingStrategy;
@@ -64,6 +65,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     private int port = DEFAULT_PORT;
     private String bindAddress = DEFAULT_BIND_ADDRESS;
     private boolean running = false;
+    private boolean preserveStructFieldNames;
     private boolean scriptingBundleHostAcquired = false;
 
     // Endpoint handler registry
@@ -98,6 +100,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         // Initialize Ghidra in headless mode
         initializeGhidra(layout);
 
+        NamingPolicy.getInstance().setPreserveStructFieldNames(preserveStructFieldNames);
         // Create providers
         programProvider = new HeadlessProgramProvider();
         threadingStrategy = new DirectThreadingStrategy();
@@ -120,6 +123,8 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
 
         // Load initial programs if specified
         loadInitialPrograms(args);
+        System.out.println("struct_field_auto_fix="
+            + NamingPolicy.getInstance().shouldAutoFixStructFieldPrefixes());
 
         // Start the HTTP server
         startServer();
@@ -168,6 +173,9 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                         bindAddress = args[++i];
                     }
                     break;
+                case "--preserve-struct-field-names":
+                    preserveStructFieldNames = true;
+                    break;
                 case "--help":
                 case "-h":
                     printUsage();
@@ -194,6 +202,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         System.out.println("  --file, -f <file>      Binary file to load");
         System.out.println("  --project <path>       Ghidra project path");
         System.out.println("  --program <name>       Program name within project");
+        System.out.println("  --preserve-struct-field-names  Never rewrite field names, even if enabled by the project");
         System.out.println("  --help, -h             Show this help");
         System.out.println("  --version, -v          Show version");
         System.out.println();
