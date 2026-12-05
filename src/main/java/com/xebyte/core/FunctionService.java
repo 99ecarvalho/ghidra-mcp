@@ -913,6 +913,7 @@ public class FunctionService {
             String rejectedName, NamingConventions.NameQualityResult quality) {
         return JsonHelper.mapOf(
                 "status", "rejected",
+                "mutation_applied", false,
                 "error", "name_quality",
                 "issue", quality.issue,
                 "rejected_name", rejectedName,
@@ -925,6 +926,7 @@ public class FunctionService {
             String rejectedName, String collidesWith) {
         return JsonHelper.mapOf(
                 "status", "rejected",
+                "mutation_applied", false,
                 "error", "name_collision",
                 "issue", "token_subset_duplicate",
                 "rejected_name", rejectedName,
@@ -2592,7 +2594,10 @@ public class FunctionService {
 
                 String funcName = func.getName();
                 long bodySize = func.getBody().getNumAddresses();
-                program.getFunctionManager().removeFunction(addr);
+                if (!program.getFunctionManager().removeFunction(addr)) {
+                    throw new FunctionOperationFailed("Ghidra refused to delete function '" + funcName
+                        + "' at " + addressStr);
+                }
 
                 Map<String, Object> delResult = new LinkedHashMap<>();
                 delResult.put("success", true);
@@ -2607,6 +2612,8 @@ public class FunctionService {
             if (errorMsg.get() != null) {
                 return Response.err(errorMsg.get());
             }
+        } catch (FunctionOperationFailed e) {
+            return Response.err(e.getMessage());
         } catch (Throwable e) {
             String msg = e.getMessage() != null ? e.getMessage() : e.toString();
             return Response.err("Failed to execute on Swing thread: " + msg);
@@ -2661,15 +2668,16 @@ public class FunctionService {
                     return null;
                 }
 
-                // Optionally disassemble first
+                // Optionally disassemble first. Every failure after this point is thrown so the
+                // transaction rolls back: a failed creation must not keep the disassembly it started.
                 if (disassembleFirst) {
                     if (program.getListing().getInstructionAt(addr) == null) {
                         AddressSet addrSet = new AddressSet(addr, addr);
                         ghidra.app.cmd.disassemble.DisassembleCommand disCmd =
                             new ghidra.app.cmd.disassemble.DisassembleCommand(addrSet, null, true);
                         if (!disCmd.applyTo(program, ghidra.util.task.TaskMonitor.DUMMY)) {
-                            errorMsg.set("Failed to disassemble at " + addressStr + ": " + disCmd.getStatusMsg());
-                            return null;
+                            throw new FunctionOperationFailed(
+                                "Failed to disassemble at " + addressStr + ": " + disCmd.getStatusMsg());
                         }
                     }
                 }
@@ -2678,14 +2686,14 @@ public class FunctionService {
                 ghidra.app.cmd.function.CreateFunctionCmd cmd =
                     new ghidra.app.cmd.function.CreateFunctionCmd(addr);
                 if (!cmd.applyTo(program, ghidra.util.task.TaskMonitor.DUMMY)) {
-                    errorMsg.set("Failed to create function at " + addressStr + ": " + cmd.getStatusMsg());
-                    return null;
+                    throw new FunctionOperationFailed(
+                        "Failed to create function at " + addressStr + ": " + cmd.getStatusMsg());
                 }
 
                 Function func = program.getFunctionManager().getFunctionAt(addr);
                 if (func == null) {
-                    errorMsg.set("Function creation reported success but function not found at " + addressStr);
-                    return null;
+                    throw new FunctionOperationFailed(
+                        "Function creation reported success but function not found at " + addressStr);
                 }
 
                 // Optionally rename the function
@@ -2712,6 +2720,8 @@ public class FunctionService {
             if (errorMsg.get() != null) {
                 return Response.err(errorMsg.get());
             }
+        } catch (FunctionOperationFailed e) {
+            return Response.err(e.getMessage());
         } catch (Throwable e) {
             String msg = e.getMessage() != null ? e.getMessage() : e.toString();
             return Response.err("Failed to execute on Swing thread: " + msg);
@@ -2733,6 +2743,77 @@ public class FunctionService {
 
     public Response createFunctionAtAddress(String addressStr, String name, boolean disassembleFirst) {
         return createFunctionAtAddress(addressStr, name, disassembleFirst, null);
+    }
+
+    /** A failure inside a write transaction that must roll the transaction back. */
+    private static final class FunctionOperationFailed extends RuntimeException {
+        FunctionOperationFailed(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Atomically create, delete and re-bound functions by exact address ranges. The bytes,
+     * instructions and data of the program are never touched, and no flow is followed.
+     */
+    @McpTool(path = "/repair_function_boundaries", method = "POST",
+             description = "Atomically create, delete or re-bound functions by exact address ranges, in ONE transaction. "
+                         + "`changes` is a JSON array of operations {entry, expected_name?, name?, expected_ranges, ranges}; all "
+                         + "range endpoints are inclusive {start,end}. The existing function at `entry` must have exactly "
+                         + "`expected_ranges` as its body (and `expected_name` if given) or the whole request is refused. "
+                         + "expected_ranges=[] creates a function (optional `name`) with body `ranges`; ranges=[] deletes the "
+                         + "function; both non-empty re-bounds it, keeping its name, signature, comments and variables. `ranges` "
+                         + "must contain the entry, be covered by whole instructions, lie in program memory and overlap no function "
+                         + "this request does not repair. Merges and splits are expressed as several operations (e.g. grow one, "
+                         + "delete the other). No bytes, instructions or data change and no code flow is followed. "
+                         + "Refusals and failures return success=false with mutation_applied=false once the program is known to be unchanged.",
+             category = "function")
+    public Response repairFunctionBoundaries(
+            @Param(value = "changes", source = ParamSource.BODY, fieldsJson = true,
+                   description = "JSON array of operations: [{\"entry\":\"0x1000\",\"expected_name\":\"FUN_00001000\","
+                               + "\"expected_ranges\":[{\"start\":\"0x1000\",\"end\":\"0x101f\"}],"
+                               + "\"ranges\":[{\"start\":\"0x1000\",\"end\":\"0x1013\"}]}]. Create: expected_ranges=[] and optional name. "
+                               + "Delete: ranges=[]. Addresses accept 0x<hex> or <space>:<hex>; both range endpoints are inclusive.")
+                    String changesJson,
+            @Param(value = "program", defaultValue = "") String programName) {
+        ServiceUtils.ProgramOrError pe = ServiceUtils.getProgramOrError(programProvider, programName);
+        if (pe.hasError()) return pe.error();
+        Program program = pe.program();
+
+        // Addresses are parsed on the request thread, before any transaction opens.
+        final List<FunctionBoundaryRepair.Operation> operations;
+        try {
+            operations = FunctionBoundaryRepair.parse(program, changesJson);
+        } catch (FunctionBoundaryRepair.Refusal refusal) {
+            return Response.ok(refusal.toResult());
+        }
+
+        final AtomicBoolean actionStarted = new AtomicBoolean(false);
+        try {
+            Map<String, Object> result = threadingStrategy.executeWrite(
+                program, "Repair function boundaries", () -> {
+                    actionStarted.set(true);
+                    return FunctionBoundaryRepair.apply(program, operations);
+                });
+            return Response.ok(result);
+        } catch (FunctionBoundaryRepair.Refusal refusal) {
+            // Thrown inside the transaction and propagated only after it was rolled back.
+            return Response.ok(refusal.toResult());
+        } catch (Exception e) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("success", false);
+            out.put("status", "failed");
+            if (!actionStarted.get() && !(e instanceof InterruptedException)
+                    && !(e instanceof java.lang.reflect.InvocationTargetException)) {
+                // The write was refused before its transaction opened.
+                out.put("mutation_applied", false);
+            } else {
+                out.put("mutation_may_have_applied", true);
+            }
+            out.put("code", "repair_failed");
+            out.put("error", e.getClass().getSimpleName() + ": " + e.getMessage());
+            return Response.ok(out);
+        }
     }
 
     // ========================================================================

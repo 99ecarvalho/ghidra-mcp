@@ -324,6 +324,11 @@ class TestSharedProjectVersionControl(unittest.TestCase):
               {**missing, "prototype": "int parseOnly(int argCount)"})
         check("set_function_this_type", {**entry, "this_type": "DurableContractClass *"},
               {**entry, "this_type": "int *"})
+        check("create_function", {"address": "1020", "name": "ContractDirectFunction"}, {"address": "9999"})
+        check("delete_function", {"address": "1020"}, {"address": "9999"})
+        repair = {"entry": "1021", "expected_ranges": [], "ranges": [{"start": "1021", "end": "1021"}],
+                  "name": "ContractRepairedFunction"}
+        check("repair_function_boundaries", {"changes": [repair]}, {"changes": [repair]})
         symbol_comment_cases(check)
         datatype_cases(check)
         self.assertEqual(checked, ALLOWED_OPERATIONS)

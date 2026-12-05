@@ -76,6 +76,7 @@ public class WriteBatchPolicyTest extends TestCase {
                 "/set_program_option", "/set_image_base", "/create_memory_block",
                 "/merge_program_documentation", "/apply_function_documentation",
                 "/run_ghidra_script", "/run_script_inline",
+                "/create_function", "/delete_function", "/repair_function_boundaries",
                 // Unlisted and future routes fail closed.
                 "/new_mutating_tool", "/server/new_admin_tool" }) {
             assertTrue(path, WriteBatchPolicy.requiresProgramCheckout(path));

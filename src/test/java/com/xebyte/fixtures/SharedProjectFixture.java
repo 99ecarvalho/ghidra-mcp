@@ -124,6 +124,13 @@ public class SharedProjectFixture {
                     // Return the first integer parameter so the decompiler retains it.
                     program.getMemory().setBytes(entry,
                         new byte[]{(byte) 0x8b, 0x44, 0x24, 0x04, (byte) 0xc3});
+                    Address extraFunction = entry.add(0x21);
+                    program.getMemory().setByte(entry.add(0x20), (byte) 0xc3);
+                    program.getMemory().setByte(extraFunction, (byte) 0xc3);
+                    if (!new DisassembleCommand(extraFunction, new AddressSet(extraFunction, extraFunction), true)
+                            .applyTo(program)) {
+                        throw new IllegalStateException("Could not disassemble synthetic uncalled function");
+                    }
                     Address dataAddress = entry.add(0x1000);
                     program.getMemory().createInitializedBlock(
                         "data", dataAddress, 0x100, (byte) 0, TaskMonitor.DUMMY, false);
