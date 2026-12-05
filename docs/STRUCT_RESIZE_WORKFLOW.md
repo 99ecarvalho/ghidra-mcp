@@ -9,6 +9,7 @@ Generic guidance for growing, shrinking, or rebuilding C/C++ structures in Ghidr
 | Create a new struct | `create_struct` |
 | 1-byte demangler/placeholder blocks same name | `create_struct` with `replace_placeholder=true`, or `resolve_duplicate_type` then `create_struct` |
 | Grow/shrink total size, keep fields that still fit | `resize_struct` |
+| Set explicit ABI alignment on a fixed-layout, unpacked struct | `set_struct_alignment` |
 | Replace entire layout (export → edit → re-import) | `recreate_struct` |
 | Change one field's type | `modify_struct_field_type` or `embed_struct_field` (by-value nested struct) |
 | Remove unused `/Demangler` stub | `resolve_duplicate_type` |
@@ -36,6 +37,13 @@ POST /resize_struct
 - **`force`**: allow shrink past defined fields (clips trailing layout). Prefer `recreate_struct` when you need a new field map.
 
 Shrinking from `0x40` (64) to `0x30` (48) without `force` fails if a field extends past byte 48 — the error suggests `force=true` or `recreate_struct`.
+
+## `set_struct_alignment`
+
+Use the absolute data type path, such as `/Demangler/Widget`. The structure must be
+unpacked and its existing size must be a multiple of the requested power-of-two alignment.
+The tool preserves the size, fields, and type identity. Review the alignment requirements
+of any packed aggregate that embeds it by value before publishing.
 
 ## `recreate_struct`
 

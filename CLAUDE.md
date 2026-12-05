@@ -2,7 +2,7 @@
 
 ## Overview
 
-MCP server bridging Ghidra reverse engineering with AI tools. 279 MCP tools for binary analysis.
+MCP server bridging Ghidra reverse engineering with AI tools. 280 MCP tools for binary analysis.
 
 - **Package**: `com.xebyte` | **Version**: 6.0.0 | **Java**: 21 LTS | **Ghidra**: 12.1.2
 
@@ -46,7 +46,7 @@ Services use constructor injection: `ProgramProvider` + `ThreadingStrategy`.
 
 Do not try to keep the full tool list in this file.
 
-- **Authoritative repo snapshot**: `tests/endpoints.json` (279 endpoints, categories, descriptions)
+- **Authoritative repo snapshot**: `tests/endpoints.json` (280 endpoints, categories, descriptions)
 - **Authoritative runtime schema**: `/mcp/schema` from the running server
 - **Usage patterns / operator guide**: `docs/prompts/TOOL_USAGE_GUIDE.md`
 

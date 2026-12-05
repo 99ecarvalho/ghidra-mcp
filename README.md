@@ -20,13 +20,13 @@
 >
 > If Ghidra MCP saves you time, consider [sponsoring the project](https://github.com/sponsors/bethington). One-time and recurring support both help fund compatibility updates, production hardening, docs, and new tooling.
 
-A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **279 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
+A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **280 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
 
 ## Why Ghidra MCP?
 
 Most Ghidra MCP implementations give you a handful of read-only tools and call it a day. This project is different — it was built by a reverse engineer who uses it daily on real binaries, not as a demo.
 
-- **279 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
+- **280 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
 - **Battle-tested AI workflows** — Proven documentation workflows (V5) refined across hundreds of functions. Includes step-by-step prompts, Hungarian notation reference, batch processing guides, and orphaned code discovery.
 - **Production-grade reliability** — Atomic transactions, batch operations (93% API call reduction), configurable timeouts, and graceful error handling. No silent failures.
 - **Cross-binary documentation transfer** — SHA-256 function hash matching propagates documentation across binary versions automatically. Document once, apply everywhere.
@@ -56,7 +56,7 @@ v5.0 moves conventions from "things to remember" into the tool layer, where they
 
 ### Core MCP Integration
 - **Full MCP Compatibility** — Complete implementation of Model Context Protocol
-- **279 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
+- **280 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
 - **Production-Ready Reliability** — Atomic transactions, batch operations, configurable timeouts
 - **Real-time Analysis** — Live integration with Ghidra's analysis engine
 
@@ -608,7 +608,7 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 ## 📊 Production Performance
 
-- **MCP Tools**: 279 tools fully implemented
+- **MCP Tools**: 280 tools fully implemented
 - **Speed**: Sub-second response for most operations
 - **Efficiency**: 93% reduction in API calls via batch operations
 - **Reliability**: Atomic transactions with all-or-nothing semantics
@@ -619,7 +619,7 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 <!-- BEGIN GENERATED API REFERENCE (tools/gen_readme_api_reference.py) -->
 
-279 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
+280 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
 
 ### Program & Session Management
 
@@ -682,6 +682,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `renew_write_batch` - Adjust the inactivity allowance for 1..300 seconds from real protected progress
 - `restore_project` - Restore a Ghidra .gar archive into a fresh on-disk project at `parent_dir/project_name`
 - `server_status` - Check headless server connection status
+- `server_version_control_add` - Publish a new private Program to the active shared project under a write batch, without retaining a checkout
 - `update_program` - Refresh an exact program path to the latest server version in the current server-bound project, reloading clean open readers; refuses checkouts and dirty local work
 
 ### Listing & Enumeration
@@ -803,6 +804,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `set_global` - Atomically apply name + type + plate-comment + array length to a global variable
 - `set_local_variable_type` - Set variable type
 - `set_parameter_type` - Set parameter type
+- `set_struct_alignment` - Set explicit byte alignment on an existing unpacked structure without changing its size or fields
 - `set_variable_storage` - Set variable storage
 - `validate_data_type` - Validate data type syntax
 - `validate_data_type_exists` - Check if data type exists
@@ -931,7 +933,6 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `server_repository_create` - Create a new repository on the server
 - `server_repository_file` - Get file info from a server repository
 - `server_repository_files` - List files in a server repository folder
-- `server_version_control_add` - Add a file to version control
 - `server_version_control_checkin` - Check in a version-controlled file; in headless mode uses the current server-bound project's exact path and any supplied repo must match
 - `server_version_control_checkout` - Check out a version-controlled file; headless mode takes an exclusive local DomainFile checkout in the current server-bound project, and any supplied repo must match
 - `server_version_control_undo_checkout` - Undo a file checkout; keep defaults to true to preserve saved local work, false intentionally discards it

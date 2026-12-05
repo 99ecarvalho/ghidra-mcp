@@ -18,6 +18,7 @@ set_decompiler_variable_type set_global create_label batch_create_labels
 create_struct create_enum create_union create_typedef clone_data_type
 create_array_type create_pointer_type create_function_signature apply_data_type
 modify_struct_field modify_struct_field_type embed_struct_field resize_struct
+set_struct_alignment
 recreate_struct resolve_duplicate_type add_struct_field remove_struct_field
 rename_data_type create_data_type_category move_data_type_to_category
 """.split())

@@ -528,6 +528,23 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         fields, text = layout("SparseRecreated")
         self.assertEqual(fields, expected)
         self.assertIn("Size: 1844 bytes", text)
+        self.ok(write("/recreate_struct", {"name": "AlignedSparse", "size": 96,
+                "fields": [{"name": "tag", "type": "int", "offset": 0},
+                           {"name": "tail", "type": "int", "offset": 88}]}))
+        self.ok(write("/create_struct", {"name": "AlignmentUser",
+                "fields": [{"name": "ptr", "type": "AlignedSparse *", "offset": 0}]}))
+        _, unaligned = layout("AlignedSparse")
+        _, pointer_user = layout("AlignmentUser")
+        self.assertIn("Alignment: 1", unaligned)
+        alignment = {"struct_path": "/AlignedSparse", "alignment": 8}
+        self.ok(write("/set_struct_alignment", alignment))
+        aligned = unaligned.replace("Alignment: 1\n", "Alignment: 8\n")
+        self.assertEqual(layout("AlignedSparse")[1], aligned)
+        for bad, reason in [(0, "invalid_alignment"), (3, "invalid_alignment"),
+                            (64, "incompatible_layout")]:
+            refusal = self.denied(write("/set_struct_alignment", {**alignment, "alignment": bad}))
+            self.assertEqual(refusal["error"], reason)
+            self.assertEqual(layout("AlignedSparse")[1], aligned)
         for offset in (-1, 3.5, "not-an-offset", 2**31):
             with self.subTest(offset=offset):
                 failure = self.denied(write("/recreate_struct", {
@@ -543,6 +560,8 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         }))
         self.load("b", program_path)
         self.assertEqual(layout("SparseRecreated", role="b")[0], expected)
+        self.assertEqual(layout("AlignedSparse", role="b")[1], aligned)
+        self.assertEqual(layout("AlignmentUser", role="b")[1], pointer_user)
         self.ok(self.call("b", "/close_project", {}))
 
         # Switch the same headless process to an unconfigured project, then back.
