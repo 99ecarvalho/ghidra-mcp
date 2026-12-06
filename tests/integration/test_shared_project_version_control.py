@@ -484,6 +484,63 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.ok(self.call("b", "/open_project", {"path": local}))
         self.denied(self.checkout("b"))
 
+    def test_checkin_publishes_exactly_the_saved_changes(self):
+        """A checkout without a saved change publishes nothing; a changed one exactly one version."""
+        def server_version(path):
+            return self.ok(self.call("a", "/get_program_version_control_status", path=path))["server_version"]
+
+        def release(path):
+            self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": path, "keep": False}))
+
+        # Check-in straight after checkout.
+        base = server_version("/Alpha")
+        self.ok(self.checkout("a", "/Alpha"))
+        refused = self.denied(self.call("a", "/checkin_program", {"path": "/Alpha", "comment": "empty"}))
+        self.assertEqual(refused["code"], "no_changes_since_checkout", refused)
+        self.assertIs(refused["mutation_applied"], False, refused)
+        self.assertIn("undo_checkout", refused["hint"], refused)
+        self.assertEqual(server_version("/Alpha"), base)
+        release("/Alpha")
+
+        # The sequence of the first shared write test (#1087): open the checked-out file, a write
+        # that changes nothing, an explicit save_program, then check in. Opening the file for
+        # update used to leave the Program marked changed, so save_program wrote a local version
+        # and the check-in published it as a new, identical server version.
+        base = server_version("/Beta")
+        self.ok(self.checkout("a", "/Beta"))
+        self.load("a", "/Beta")
+        self.call("a", "/rename_function_by_address",
+                  {"function_address": "1000", "new_name": "GetInitialValue"}, program="Beta")
+        saved = self.ok(self.call("a", "/save_program", program="Beta"))
+        self.assertIs(saved["saved"], False, saved)
+        status = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
+        self.assertFalse(status["modified_since_checkout"], status)
+        refused = self.denied(self.call("a", "/checkin_program", {"path": "/Beta", "comment": "empty"}))
+        self.assertEqual(refused["code"], "no_changes_since_checkout", refused)
+        self.assertEqual(refused["version"], base, refused)
+        self.assertFalse(refused["version_bumped"], refused)
+        self.assertEqual(server_version("/Beta"), base)
+        self.ok(self.call("a", "/save_all_programs"))
+        self.denied(self.call("a", "/checkin_program", {"path": "/Beta", "comment": "empty"}))
+        self.assertEqual(server_version("/Beta"), base)
+        release("/Beta")
+
+        # The same sequence with a real edit creates exactly one version.
+        base = server_version("/Gamma")
+        self.ok(self.checkout("a", "/Gamma"))
+        self.load("a", "/Gamma")
+        renamed = self.call("a", "/rename_function_by_address",
+                            {"function_address": "1000", "new_name": "GetEditedValue"}, program="Gamma")
+        self.assertNotIn("error", renamed, renamed)
+        # The write batch checkpoints the edit itself, so the explicit save has nothing left to write.
+        self.ok(self.call("a", "/save_program", program="Gamma"))
+        status = self.ok(self.call("a", "/get_program_version_control_status", path="/Gamma"))
+        self.assertTrue(status["modified_since_checkout"], status)
+        published = self.ok(self.call("a", "/checkin_program", {"path": "/Gamma", "comment": "one version"}))
+        self.assertEqual((published["version_before"], published["version"]), (base, base + 1), published)
+        self.assertTrue(published["version_bumped"], published)
+        self.assertEqual(server_version("/Gamma"), base + 1)
+
     def test_sparse_structs_and_project_field_naming(self):
         clients = self.root / "clients"
         project_a = clients / "a" / "client.gpr"

@@ -666,7 +666,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 
 - `archive_project` - Archive the currently open project to a Ghidra-native .gar file
 - `begin_write_batch` - Acquire this MCP process's write lease
-- `checkin_program` - Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state
+- `checkin_program` - Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state; refuses a checkout with no saved change (`no_changes_since_checkout`) instead of creating an empty version
 - `checkpoint_write_batch` - Durably save changed, safely-owned programs without checking in
 - `close_project` - Close the currently open project
 - `create_project` - Create a new Ghidra project

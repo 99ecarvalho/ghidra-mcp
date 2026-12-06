@@ -223,7 +223,7 @@ public class HeadlessManagementService {
         return Response.ok(programProvider.addProgramToVersionControl(path, repo, comment, keepCheckedOut));
     }
 
-    @McpTool(path = "/checkin_program", method = "POST", description = "Check an exact project program path in to the shared Ghidra Server. Requires a server-bound project and a local checkout. Saves pending edits safely and reports the observed version and checkout state; a no-change checkin does not claim a new version.", category = "headless")
+    @McpTool(path = "/checkin_program", method = "POST", description = "Check an exact project program path in to the shared Ghidra Server. Requires a server-bound project and a local checkout. Saves pending edits safely and reports the observed version and checkout state. A successful check-in creates exactly one new version. A checkout with no saved change is refused (success false, code no_changes_since_checkout, mutation_applied false) and creates no version; release it with undo_checkout instead.", category = "headless")
     public Response checkinProgram(
             @Param(value = "path", source = ParamSource.BODY, description = "Exact program path within the current server-bound project (e.g. '/scratch/writetest'); empty uses the current program only if it belongs to that project") String path,
             @Param(value = "comment", source = ParamSource.BODY, description = "Checkin comment") String comment,

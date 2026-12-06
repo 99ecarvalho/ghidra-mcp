@@ -54,6 +54,27 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- A parameter sent where its route does not read it is refused with HTTP 400
+  and `mutation_applied: false` before write-lease admission, the checkout
+  guard and any transaction: a JSON body key for a query parameter (notably
+  `program`, which used to be ignored so the edit fell back to the current
+  Program), a query key for a body parameter, and a body `dry_run`. The same
+  check runs again inside the annotation scanner, and the manual
+  `/configure_analyzer` and `/batch_set_variable_types` routes refuse a query
+  `program`. Requests that use the schema's sources are unchanged.
+- A dry run uses the route's own `program` parameter (query or body) and
+  refuses, instead of running for real, when that Program is not open.
+- The checkout guard refuses a non-empty program selector that resolves to no
+  open Program with HTTP 400 `program_not_found`, naming the requested
+  Program, instead of inspecting the current Program and naming it in a 409.
+  An empty selector keeps selecting the current Program.
+- Opening a checked-out Program no longer marks it changed, and
+  `save_program`/`save_all_programs` skip programs with no unsaved database
+  change. A check-in after such a save created a new server version identical
+  to its predecessor.
+- `checkin_program` refuses a checkout with no saved change with
+  `no_changes_since_checkout` (`mutation_applied: false`); release it with
+  `undo_checkout`. A successful check-in creates exactly one version.
 - A headless shared-project client reconnects in the background after Ghidra
   drops its repository handle. Recovery does not restart the client, retry
   mutations, or change existing checkouts.

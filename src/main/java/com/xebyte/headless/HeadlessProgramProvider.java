@@ -47,6 +47,7 @@ import ghidra.program.model.lang.LanguageService;
 import ghidra.program.model.listing.Program;
 import ghidra.program.util.DefaultLanguageService;
 import ghidra.util.Msg;
+import ghidra.util.exception.VersionException;
 import ghidra.util.task.ConsoleTaskMonitor;
 import ghidra.util.task.TaskMonitor;
 
@@ -553,7 +554,21 @@ public class HeadlessProgramProvider implements ProgramProvider {
             if (version <= 0) throw new IOException("Cannot determine the published Program revision.");
             return (Program) file.getReadOnlyDomainObject(this, version, monitor);
         }
-        return (Program) file.getDomainObject(this, true, recover, monitor);
+        // Both okToUpgrade=true (OpenMode.UPGRADE, which also re-runs the property fixes) and
+        // okToRecover=true mark the Program as changed on open, even though the database is
+        // untouched. DomainFile.save() then writes a local version of that unchanged database,
+        // and on a checked-out file a check-in publishes it as a new version. So open for
+        // update first, upgrade only when Ghidra reports the file needs it, and ask for
+        // recovery only when there is recovery data (okToRecover=false would delete it).
+        boolean recoverData = recover && file.canRecover();
+        try {
+            return (Program) file.getDomainObject(this, false, recoverData, monitor);
+        } catch (VersionException e) {
+            if (!e.isUpgradable()) {
+                throw e;
+            }
+            return (Program) file.getDomainObject(this, true, recoverData, monitor);
+        }
     }
 
     /** Called only with exclusive HTTP request admission, after a typed RMI read failure. */
@@ -1023,6 +1038,15 @@ public class HeadlessProgramProvider implements ProgramProvider {
             final String checkinComment = comment == null ? "" : comment;
             saveVersionControlProgram(opened, checkinComment);
             if (!file.canCheckin()) {
+                if (file.isCheckedOut() && !file.modifiedSinceCheckout()) {
+                    // Nothing was saved since checkout: a check-in would have nothing to
+                    // publish. Refuse instead of creating or claiming a version.
+                    out.put("code", "no_changes_since_checkout");
+                    out.put("mutation_applied", false);
+                    out.put("hint", "The checkout has no saved change. Use undo_checkout "
+                        + "(/server/version_control/undo_checkout, keep=false) to release it.");
+                    throw new IOException("Checkout has no saved change to check in.");
+                }
                 throw new IOException("File has no saved changes to check in or repository is read-only.");
             }
             releaseVersionControlProgram(opened, out);
