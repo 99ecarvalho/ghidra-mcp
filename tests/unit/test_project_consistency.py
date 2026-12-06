@@ -255,6 +255,9 @@ class TestJavaArchitecture(unittest.TestCase):
             "/list_projects",
             "/move_file",
             "/move_folder",
+            # Orphan recovery acts on the headless server's own project and repository adapter
+            # (#1124); the GUI's checkouts belong to the interactive user.
+            "/server/version_control/release_orphaned_checkout",
         }
 
         self.assertEqual(gui - headless - annotated, gui_only_expected)

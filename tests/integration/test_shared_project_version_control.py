@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -85,6 +86,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
                                 stderr=subprocess.STDOUT, timeout=20)
         if result.returncode:
             raise AssertionError(result.stdout)
+        return result.stdout
 
     @classmethod
     def start(cls, role, main, *args):
@@ -753,6 +755,162 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         status, health = self.call_response("b", "/health")
         self.assertEqual((status, health["status"], health["repository_status"]),
                          (200, "healthy", "not_applicable"))
+
+    def orphan(self, role, path, project_role="a"):
+        """Take a server checkout as `role` for `project_role`'s project location and keep no local record."""
+        output = self.run_java("orphan", "com.xebyte.fixtures.SharedProjectFixture", str(self.root), "checkout",
+                               role, path, str(self.root / "clients" / project_role), "client")
+        line = [text for text in output.splitlines() if text.startswith("CHECKOUT ")][-1].split()
+        return int(line[1]), int(line[2])
+
+    def release(self, role, path, checkout_id):
+        return self.call(role, "/server/version_control/release_orphaned_checkout",
+                         {"path": path, "checkout_id": checkout_id})
+
+    def listed(self, role, path):
+        return [item["checkout_id"] for item in
+                self.ok(self.call(role, "/get_program_version_control_status", path=path))["checkouts"]]
+
+    def test_orphaned_checkout_is_reported_refused_and_released_by_its_owner(self):
+        """A server checkout of this user and project that the local project lost: seen, never doubled, released."""
+        base = self.ok(self.call("a", "/get_program_version_control_status", path="/Alpha"))
+        self.assertEqual(base["orphaned_checkouts"], [], base)
+        self.assertNotIn("code", base)
+
+        checkout_id, version = self.orphan("a", "/Alpha")
+        status = self.ok(self.call("a", "/get_program_version_control_status", path="/Alpha"))
+        self.assertEqual(status["code"], "orphaned_server_checkout", status)
+        self.assertFalse(status["checked_out"], status)
+        self.assertIsNone(status.get("checkout_id"), status)
+        self.assertEqual(status["orphaned_checkout"]["checkout_id"], checkout_id, status)
+        self.assertEqual(status["orphaned_checkout"]["version"], version, status)
+        self.assertEqual(status["orphaned_checkout"]["owner"], "fixture_a", status)
+        self.assertTrue(status["orphaned_checkout"]["project"].endswith(str(self.root / "clients" / "a" / "client")),
+                        status)
+        self.assertEqual([item["checkout_id"] for item in status["checkouts"]], [checkout_id], status)
+        self.assertIn("release_orphaned_checkout", status["hint"])
+
+        # Checkout refuses instead of asking the server for a second checkout.
+        refused = self.denied(self.checkout("a", "/Alpha"))
+        self.assertEqual(refused["code"], "orphaned_server_checkout", refused)
+        self.assertIs(refused["mutation_applied"], False, refused)
+        self.assertEqual(refused["orphaned_checkout"]["checkout_id"], checkout_id, refused)
+        self.assertEqual(self.listed("a", "/Alpha"), [checkout_id])
+
+        # Another user sees the checkout but it is not theirs to release, and is not an orphan to them.
+        seen = self.ok(self.call("b", "/get_program_version_control_status", path="/Alpha"))
+        self.assertEqual(seen["orphaned_checkouts"], [], seen)
+        self.assertNotIn("code", seen)
+        other = self.denied(self.release("b", "/Alpha", checkout_id))
+        self.assertEqual(other["code"], "checkout_owner_mismatch", other)
+        self.assertIs(other["mutation_applied"], False, other)
+
+        unknown = self.denied(self.release("a", "/Alpha", checkout_id + 1000))
+        self.assertEqual(unknown["code"], "checkout_not_found", unknown)
+        self.assertEqual(self.listed("a", "/Alpha"), [checkout_id])
+
+        released = self.ok(self.release("a", "/Alpha", checkout_id))
+        self.assertEqual(released["released_checkout_id"], checkout_id, released)
+        self.assertEqual(released["checkouts"], [], released)
+        self.assertEqual(released["orphaned_checkouts"], [], released)
+        self.assertNotIn("code", released)
+        self.assertEqual(self.listed("a", "/Alpha"), [])
+        self.assertEqual(self.listed("b", "/Alpha"), [])
+
+        # The file is usable again: a normal checkout and undo.
+        self.ok(self.checkout("a", "/Alpha"))
+        self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Alpha", "keep": False}))
+        self.assertEqual(self.listed("a", "/Alpha"), [])
+
+    def test_release_refuses_other_projects_other_users_and_local_checkouts(self):
+        # Same user, another project location (another machine or directory).
+        elsewhere, _ = self.orphan("a", "/Alpha", project_role="b")
+        status = self.ok(self.call("a", "/get_program_version_control_status", path="/Alpha"))
+        self.assertEqual(status["orphaned_checkouts"], [], status)
+        self.assertEqual([item["checkout_id"] for item in status["checkouts"]], [elsewhere], status)
+        refused = self.denied(self.release("a", "/Alpha", elsewhere))
+        self.assertEqual(refused["code"], "checkout_project_mismatch", refused)
+        self.assertIs(refused["mutation_applied"], False, refused)
+        self.assertEqual(self.listed("a", "/Alpha"), [elsewhere])
+
+        # Another user, even from the same project location.
+        theirs, _ = self.orphan("b", "/Beta", project_role="a")
+        refused = self.denied(self.release("a", "/Beta", theirs))
+        self.assertEqual(refused["code"], "checkout_owner_mismatch", refused)
+        self.assertEqual(self.listed("a", "/Beta"), [theirs])
+        self.assertEqual(self.ok(self.call("a", "/get_program_version_control_status",
+                                           path="/Beta"))["orphaned_checkouts"], [])
+
+        # A file with a local checkout: its own checkout is never an orphan, and nothing is discarded.
+        self.ok(self.checkout("a", "/Gamma"))
+        self.load("a", "/Gamma")
+        local = self.ok(self.call("a", "/get_program_version_control_status", path="/Gamma"))
+        self.assertTrue(local["checked_out"], local)
+        self.assertEqual(local["orphaned_checkouts"], [], local)
+        self.assertNotIn("code", local)
+        refused = self.denied(self.release("a", "/Gamma", local["checkout_id"]))
+        self.assertEqual(refused["code"], "local_checkout_present", refused)
+        self.assertIs(refused["mutation_applied"], False, refused)
+        still = self.ok(self.call("a", "/get_program_version_control_status", path="/Gamma"))
+        self.assertTrue(still["checked_out"], still)
+        self.assertEqual(still["checkout_id"], local["checkout_id"], still)
+        self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Gamma", "keep": False}))
+
+        # The foreign checkouts are still there for their owners.
+        self.assertEqual(self.listed("b", "/Alpha"), [elsewhere])
+        self.assertEqual(self.listed("b", "/Beta"), [theirs])
+
+    def test_silent_repository_ends_in_a_structured_error_and_leaves_no_operation_active(self):
+        # A short stall bound for this client: the server process is frozen, its sockets stay open.
+        client = self.processes["a"]
+        client.terminate()
+        client.wait(timeout=15)
+        with mock.patch.dict(os.environ, {"GHIDRA_MCP_REPOSITORY_STALL_SECONDS": "3"}):
+            self.start_client("a")
+        before = self.ok(self.call("a", "/get_program_version_control_status", path="/Alpha"))
+        server = self.processes["server"]
+        server.send_signal(signal.SIGSTOP)
+        try:
+            started = time.monotonic()
+            stuck = self.checkout("a", "/Alpha")
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 12, "the call waited for the silent repository")
+            self.assertFalse(stuck.get("success"), stuck)
+            self.assertEqual(stuck["code"], "repository_unreachable", stuck)
+            self.assertIs(stuck["mutation_may_have_applied"], True, stuck)
+            self.assertIs(stuck["do_not_replay"], True, stuck)
+            # The real RMI sockets were tracked and closed, which freed the blocked worker.
+            self.assertGreaterEqual(stuck["aborted_sockets"], 1, stuck)
+            self.assertIs(stuck["operation_unwound"], True, stuck)
+            self.assertIn("./tke ghidra-mcp access", stuck["hint"], stuck)
+            self.assertIn("get_program_version_control_status", stuck["hint"], stuck)
+            self.assertNotEqual(stuck.get("status"), "checked_out", stuck)
+            lease = self.call("a", "/get_write_batch_status")
+            self.assertIs(lease["operation_active"], False, lease)
+            self.assertIs(lease["mutation_ticket_active"], False, lease)
+            self.assertEqual(lease["state"], "active", lease)
+
+            started = time.monotonic()
+            read = self.call("a", "/get_program_version_control_status", path="/Alpha")
+            self.assertLess(time.monotonic() - started, 12)
+            # Bounded too: the SDK dropped the connection after the aborted call, or the watchdog answers.
+            self.assertFalse(read.get("success"), read)
+            self.assertTrue(read.get("code") in ("repository_unreachable", "repository_operation_pending")
+                            or "not connected" in read.get("error", ""), read)
+        finally:
+            server.send_signal(signal.SIGCONT)
+        self.wait_for(lambda: self.call_response("a", "/health")[0] == 200, "health recovers after the server resumes")
+
+        # Nothing is left blocked, nothing was half-done, and the same request now works.
+        def settled():
+            reply = self.call("a", "/get_program_version_control_status", path="/Alpha")
+            return reply.get("success") is True
+        self.wait_for(settled, "status works after the server resumes")
+        after = self.ok(self.call("a", "/get_program_version_control_status", path="/Alpha"))
+        self.assertEqual(after["server_version"], before["server_version"], after)
+        self.assertEqual(after["checkouts"], [], after)
+        self.ok(self.checkout("a", "/Alpha"))
+        self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Alpha", "keep": False}))
 
 
 if __name__ == "__main__":

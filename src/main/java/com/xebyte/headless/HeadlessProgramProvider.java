@@ -77,6 +77,8 @@ public class HeadlessProgramProvider implements ProgramProvider {
     private final TaskMonitor monitor;
     private volatile Project project;
     private final RepositoryHealthProbe repositoryProbe = new RepositoryHealthProbe();
+    private final RepositoryOperationGuard repositoryGuard =
+        RepositoryOperationGuard.fromEnvironment(TrackingSSLSocketFactory::abortAll);
     private GhidraProject ghidraProject;  // For headless project management
     // Modification numbers are meaningful only for the same live DomainObject instance.
     private final Map<Program, WriteCheckpointStore.Entry> checkpointedPrograms = new WeakHashMap<>();
@@ -462,7 +464,13 @@ public class HeadlessProgramProvider implements ProgramProvider {
      * This method returns a structured result so the endpoint handler can
      * surface what actually went wrong rather than the legacy bare null.
      */
-    public synchronized ProgramLoadResult loadProgramFromProjectDetailed(String projectPath) {
+    public ProgramLoadResult loadProgramFromProjectDetailed(String projectPath) {
+        return repositoryGuard.run("Load program", RepositoryOperationGuard.Kind.TRANSFER,
+            () -> loadProgramFromProjectLocked(projectPath), failure -> ProgramLoadResult.failure(
+                failure.get("error") + " " + failure.get("hint")));
+    }
+
+    private synchronized ProgramLoadResult loadProgramFromProjectLocked(String projectPath) {
         if (project == null) {
             return ProgramLoadResult.failure(
                 "No project open. Call /open_project first, pointing at the .gpr "
@@ -552,7 +560,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
             // remote buffer opened. Pin it so a read retry cannot change revisions.
             int version = file.getVersion();
             if (version <= 0) throw new IOException("Cannot determine the published Program revision.");
-            return (Program) file.getReadOnlyDomainObject(this, version, monitor);
+            return (Program) file.getReadOnlyDomainObject(this, version, repositoryGuard.monitor());
         }
         // Both okToUpgrade=true (OpenMode.UPGRADE, which also re-runs the property fixes) and
         // okToRecover=true mark the Program as changed on open, even though the database is
@@ -562,12 +570,12 @@ public class HeadlessProgramProvider implements ProgramProvider {
         // recovery only when there is recovery data (okToRecover=false would delete it).
         boolean recoverData = recover && file.canRecover();
         try {
-            return (Program) file.getDomainObject(this, false, recoverData, monitor);
+            return (Program) file.getDomainObject(this, false, recoverData, repositoryGuard.monitor());
         } catch (VersionException e) {
             if (!e.isUpgradable()) {
                 throw e;
             }
-            return (Program) file.getDomainObject(this, true, recoverData, monitor);
+            return (Program) file.getDomainObject(this, true, recoverData, repositoryGuard.monitor());
         }
     }
 
@@ -596,7 +604,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
                 || file.isChanged() || file.isBusy() || file.canRecover()) {
             throw new IOException("A changed file identity, checkout, or pending local work prevents recovery.");
         }
-        Program fresh = (Program) file.getReadOnlyDomainObject(this, opened.getVersion(), monitor);
+        Program fresh = (Program) file.getReadOnlyDomainObject(this, opened.getVersion(), repositoryGuard.monitor());
         if (fresh == null || fresh == stale) throw new IOException("The original published revision did not reopen.");
         boolean installed = false;
         try {
@@ -822,7 +830,13 @@ public class HeadlessProgramProvider implements ProgramProvider {
      * Publish a new private Program in the active shared project, without retaining a
      * checkout. Close the saved object first: the SDK forces a checkout for open Programs.
      */
-    public synchronized Map<String, Object> addProgramToVersionControl(String path,
+    public Map<String, Object> addProgramToVersionControl(String path, String repoName,
+            String comment, boolean keepCheckedOut) {
+        return guardedRepositoryOperation("Publish", RepositoryOperationGuard.Kind.MUTATION,
+            () -> addProgramToVersionControlLocked(path, repoName, comment, keepCheckedOut));
+    }
+
+    private synchronized Map<String, Object> addProgramToVersionControlLocked(String path,
             String repoName, String comment, boolean keepCheckedOut) {
         Map<String, Object> out = versionControlResult();
         VersionControlProgram opened = null;
@@ -856,7 +870,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
             // An exception after dispatch can mean an upload whose response was lost.
             // Report uncertainty, and never retry, overwrite, or delete the local copy here.
             out.put("status", "publication_unknown");
-            file.addToVersionControl(initialComment, false, monitor);
+            file.addToVersionControl(initialComment, false, repositoryGuard.monitor());
             addVersionControlStatus(file, out);
             out.put("status", "published");
             if (!file.isVersioned() || file.isCheckedOut()) {
@@ -877,7 +891,12 @@ public class HeadlessProgramProvider implements ProgramProvider {
      * Acquire an exclusive checkout in the active project's local store.
      * A server checkout belonging to another project is never treated as ours.
      */
-    public synchronized Map<String, Object> checkoutProgram(String path) {
+    public Map<String, Object> checkoutProgram(String path) {
+        return guardedRepositoryOperation("Checkout", RepositoryOperationGuard.Kind.MUTATION,
+            () -> checkoutProgramLocked(path));
+    }
+
+    private synchronized Map<String, Object> checkoutProgramLocked(String path) {
         Map<String, Object> out = versionControlResult();
         VersionControlProgram opened = null;
         DomainFile file = null;
@@ -887,13 +906,14 @@ public class HeadlessProgramProvider implements ProgramProvider {
             if (file.isCheckedOut()) {
                 throw new IOException("File is already checked out to this project.");
             }
+            requireNoOrphanedCheckout(file, out);
             if (!file.canCheckout()) {
                 throw new IOException("File cannot be checked out to this project.");
             }
             opened = lockVersionControlProgram(file, false);
             releaseVersionControlProgram(opened, out);
             requireClosedVersionControlFile(file);
-            if (!file.checkout(true, monitor)) {
+            if (!file.checkout(true, repositoryGuard.monitor())) {
                 throw new IOException("Exclusive checkout denied by the repository.");
             }
             out.put("status", "checked_out");
@@ -916,7 +936,12 @@ public class HeadlessProgramProvider implements ProgramProvider {
      * Undo only this project's checkout. Unsaved edits require a keep copy;
      * they are saved safely before DomainFile creates that private copy.
      */
-    public synchronized Map<String, Object> undoCheckoutProgram(String path, boolean keepCopy) {
+    public Map<String, Object> undoCheckoutProgram(String path, boolean keepCopy) {
+        return guardedRepositoryOperation("Undo checkout", RepositoryOperationGuard.Kind.MUTATION,
+            () -> undoCheckoutProgramLocked(path, keepCopy));
+    }
+
+    private synchronized Map<String, Object> undoCheckoutProgramLocked(String path, boolean keepCopy) {
         Map<String, Object> out = versionControlResult();
         VersionControlProgram opened = null;
         DomainFile file = null;
@@ -966,7 +991,12 @@ public class HeadlessProgramProvider implements ProgramProvider {
      * Refresh a clean reader, never merge or discard local work. Reopening is
      * required: refreshing project metadata alone leaves an old Program in memory.
      */
-    public synchronized Map<String, Object> updateProgram(String path) {
+    public Map<String, Object> updateProgram(String path) {
+        return guardedRepositoryOperation("Update", RepositoryOperationGuard.Kind.TRANSFER,
+            () -> updateProgramLocked(path));
+    }
+
+    private synchronized Map<String, Object> updateProgramLocked(String path) {
         Map<String, Object> out = versionControlResult();
         VersionControlProgram opened = null;
         DomainFile file = null;
@@ -1002,7 +1032,12 @@ public class HeadlessProgramProvider implements ProgramProvider {
     }
 
     /** Observe local checkout identity separately from all server checkout owners. */
-    public synchronized Map<String, Object> getProgramVersionControlStatus(String path) {
+    public Map<String, Object> getProgramVersionControlStatus(String path) {
+        return guardedRepositoryOperation("Version control status", RepositoryOperationGuard.Kind.READ,
+            () -> getProgramVersionControlStatusLocked(path));
+    }
+
+    private synchronized Map<String, Object> getProgramVersionControlStatusLocked(String path) {
         Map<String, Object> out = versionControlResult();
         try {
             DomainFile file = resolveVersionControlFile(path, false, out);
@@ -1020,7 +1055,12 @@ public class HeadlessProgramProvider implements ProgramProvider {
      * publication retains the saved local checkout; failures after publication
      * report the actual server version and remaining local recovery state.
      */
-    public synchronized Map<String, Object> checkinProgram(String path, String comment,
+    public Map<String, Object> checkinProgram(String path, String comment, boolean keepCheckedOut) {
+        return guardedRepositoryOperation("Checkin", RepositoryOperationGuard.Kind.MUTATION,
+            () -> checkinProgramLocked(path, comment, keepCheckedOut));
+    }
+
+    private synchronized Map<String, Object> checkinProgramLocked(String path, String comment,
             boolean keepCheckedOut) {
         Map<String, Object> out = versionControlResult();
         VersionControlProgram opened = null;
@@ -1055,7 +1095,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
                 public boolean keepCheckedOut() { return keepCheckedOut; }
                 public String getComment() { return checkinComment; }
                 public boolean createKeepFile() { return false; }
-            }, monitor);
+            }, repositoryGuard.monitor());
             int versionAfter = serverItem(file).getVersion();
             out.put("version", versionAfter);
             out.put("version_bumped", versionAfter > versionBefore);
@@ -1076,6 +1116,149 @@ public class HeadlessProgramProvider implements ProgramProvider {
             unlockVersionControlProgram(opened);
         }
         return out;
+    }
+
+    /**
+     * Run one repository-bound operation under the stall watchdog: it gives up with a structured
+     * {@code repository_unreachable} result instead of waiting for ever on a silent server.
+     */
+    public Map<String, Object> guardedRepositoryOperation(String operation,
+            RepositoryOperationGuard.Kind kind, java.util.function.Supplier<Map<String, Object>> body) {
+        return repositoryGuard.run(operation, kind, body, failure -> failure);
+    }
+
+    RepositoryOperationGuard repositoryGuard() {
+        return repositoryGuard;
+    }
+
+    /**
+     * Terminate a server checkout that belongs to this user and this project but that the local project
+     * does not record (an interrupted checkout whose response never arrived, or a lost local record).
+     * Refuses every other checkout and every file that has a local checkout, so no local edit can be
+     * discarded. Uses the project's own repository adapter and verifies that the checkout is gone.
+     */
+    public Map<String, Object> releaseOrphanedCheckout(String path, long checkoutId) {
+        return guardedRepositoryOperation("Release orphaned checkout",
+            RepositoryOperationGuard.Kind.MUTATION, () -> releaseOrphanedCheckoutLocked(path, checkoutId));
+    }
+
+    private synchronized Map<String, Object> releaseOrphanedCheckoutLocked(String path, long checkoutId) {
+        Map<String, Object> out = versionControlResult();
+        DomainFile file = null;
+        try {
+            file = resolveVersionControlFile(path, false, out);
+            requireWritableVersionControlFile(file);
+            out.put("requested_checkout_id", checkoutId);
+            if (file.isCheckedOut()) {
+                throw refusal(out, "local_checkout_present", "This project has a local checkout of the file; "
+                    + "use undo_checkout (it keeps or discards the local work explicitly).");
+            }
+            ItemCheckoutStatus target = null;
+            ItemCheckoutStatus[] checkouts = file.getCheckouts();
+            if (checkouts != null) {
+                for (ItemCheckoutStatus checkout : checkouts) {
+                    if (checkout.getCheckoutId() == checkoutId) target = checkout;
+                }
+            }
+            if (target == null) {
+                throw refusal(out, "checkout_not_found", "The repository lists no checkout with this id on the file.");
+            }
+            RepositoryAdapter repository = project.getProjectData().getRepository();
+            if (!repository.getUser().getName().equals(target.getUser())) {
+                throw refusal(out, "checkout_owner_mismatch", "The checkout belongs to another repository user.");
+            }
+            if (!isThisProject(file, target.getProjectPath())) {
+                throw refusal(out, "checkout_project_mismatch", "The checkout was made from another project.");
+            }
+            repository.terminateCheckout(file.getParent().getPathname(), file.getName(), checkoutId, false);
+            ItemCheckoutStatus[] remaining = file.getCheckouts();
+            if (remaining != null) {
+                for (ItemCheckoutStatus checkout : remaining) {
+                    if (checkout.getCheckoutId() == checkoutId) {
+                        throw new IOException("The checkout is still listed after it was terminated.");
+                    }
+                }
+            }
+            out.put("status", "orphaned_checkout_released");
+            out.put("released_checkout_id", checkoutId);
+            out.put("mutation_applied", true);
+            addVersionControlStatus(file, out);
+            out.put("success", true);
+        } catch (Exception e) {
+            versionControlFailure("Release orphaned checkout", e, file, null, out);
+        }
+        return out;
+    }
+
+    private static IOException refusal(Map<String, Object> out, String code, String message) {
+        out.put("code", code);
+        out.put("mutation_applied", false);
+        out.put("hint", message);
+        return new IOException(message);
+    }
+
+    /**
+     * Whether a server checkout's recorded project path is this project: the recorded value is
+     * "<host>::<project location>", and the host is "<standalone>" when the machine's name could not
+     * be resolved at checkout time.
+     */
+    private static boolean isThisProject(DomainFile file, String recorded) {
+        return isRecordedProject(file.getProjectLocator().toString(), recorded);
+    }
+
+    static boolean isRecordedProject(String locator, String recorded) {
+        if (recorded == null) return false;
+        String local = ItemCheckoutStatus.getProjectPath(locator, false);
+        int split = recorded.indexOf("::");
+        if (split < 0 || !recorded.substring(split + 2).equals(locator)) return false;
+        String host = recorded.substring(0, split);
+        return host.equals("<standalone>")
+            || host.equals(local.substring(0, local.length() - locator.length() - 2));
+    }
+
+    /** Server checkouts of this user and project while the local project records none. */
+    private List<ItemCheckoutStatus> orphanedCheckouts(DomainFile file, ItemCheckoutStatus[] checkouts)
+            throws IOException {
+        List<ItemCheckoutStatus> orphans = new ArrayList<>();
+        if (file.isCheckedOut() || checkouts == null) return orphans;
+        String user = project.getProjectData().getRepository().getUser().getName();
+        for (ItemCheckoutStatus checkout : checkouts) {
+            if (user.equals(checkout.getUser()) && isThisProject(file, checkout.getProjectPath())) {
+                orphans.add(checkout);
+            }
+        }
+        return orphans;
+    }
+
+    private void describeOrphanedCheckouts(List<ItemCheckoutStatus> orphans, Map<String, Object> out) {
+        List<Map<String, Object>> entries = new ArrayList<>();
+        for (ItemCheckoutStatus checkout : orphans) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("checkout_id", checkout.getCheckoutId());
+            entry.put("version", checkout.getCheckoutVersion());
+            entry.put("project", checkout.getProjectPath());
+            entry.put("owner", checkout.getUser());
+            entry.put("checkout_type", checkout.getCheckoutType().toString());
+            entries.add(entry);
+        }
+        out.put("orphaned_checkouts", entries);
+        if (!entries.isEmpty()) {
+            out.put("orphaned_checkout", entries.get(0));
+            out.putIfAbsent("code", "orphaned_server_checkout");
+            out.putIfAbsent("hint", "The repository holds a checkout of this file by this user and project "
+                + "that the local project does not record (an interrupted checkout or a lost local record). "
+                + "No local edit exists for it: release it with release_orphaned_checkout(path, checkout_id, "
+                + "write_token) before checking out again.");
+        }
+    }
+
+    private void requireNoOrphanedCheckout(DomainFile file, Map<String, Object> out) throws IOException {
+        List<ItemCheckoutStatus> orphans = orphanedCheckouts(file, file.getCheckouts());
+        if (orphans.isEmpty()) return;
+        describeOrphanedCheckouts(orphans, out);
+        out.put("mutation_applied", false);
+        throw new IOException("The repository already holds a checkout of this file for this user and "
+            + "project that the local project does not record; no second checkout was created.");
     }
 
     private Map<String, Object> versionControlResult() {
@@ -1416,6 +1599,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
         out.put("checkout_id", local == null ? null : local.getCheckoutId());
         out.put("checkout_owner", local == null ? null : local.getUser());
         out.put("checkouts", owners);
+        describeOrphanedCheckouts(orphanedCheckouts(file, checkouts), out);
     }
 
     /**
