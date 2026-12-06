@@ -235,8 +235,71 @@ public class CheckoutGuardTest extends TestCase {
     }
 
     public void testNegativeUnknownSelectorNameCannotFallThroughToCurrent() throws Exception {
-        current(readOnlyRevision("Main"));
-        assertNotNull(guard.inspectRequest("/set_comment", "does-not-exist", null));
+        Opened main = readOnlyRevision("Main");
+        current(main);
+        CheckoutGuard.Violation v = guard.inspectRequest("/set_comment", "does-not-exist", null);
+        assertNotNull(v);
+        assertEquals("program_not_found", v.code());
+    }
+
+    public void testUnresolvedSelectorIsRefusedByNameAndNeverInspectsTheCurrentProgram() throws Exception {
+        Opened startup = readOnlyRevision("Startup");
+        current(startup);
+        for (String route : new String[] {"/rename_or_label", "/create_label", "/delete_label"}) {
+            CheckoutGuard.Violation v = guard.inspectRequest(route, "libtkelib.so", null);
+            assertNotNull(route, v);
+            assertEquals(400, v.status());
+            assertEquals("program_not_found", v.code());
+            assertEquals("unresolved_selector", v.reason());
+            Map<String, Object> result = v.toResult();
+            assertEquals(false, result.get("success"));
+            assertEquals(false, result.get("mutation_applied"));
+            assertEquals("libtkelib.so", result.get("program"));
+            assertEquals("libtkelib.so", result.get("requested_program"));
+            assertTrue(v.message().contains("libtkelib.so"));
+            assertFalse("must not name the current Program as the culprit", v.message().contains("/Startup"));
+        }
+        verify(provider, never()).getCurrentProgram();
+        verify(startup.program, never()).startTransaction(anyString());
+    }
+
+    public void testUnresolvedSelectorListsTheOpenPrograms() throws Exception {
+        Opened startup = owned("Startup");
+        when(provider.getAllOpenPrograms()).thenReturn(new Program[] {startup.program});
+        CheckoutGuard.Violation v = guard.inspectRequest("/create_label", "/libtkelib.so", null);
+        assertTrue(v.message().contains("Open Programs: Startup"));
+        assertTrue(v.message().contains("/libtkelib.so"));
+    }
+
+    public void testUnresolvedSelectorIsRefusedInALocalProjectToo() throws Exception {
+        Opened startup = owned("Startup");
+        current(startup);
+        when(data.getRepository()).thenReturn(null);
+        assertEquals("program_not_found", guard.inspectRequest("/create_label", "libtkelib.so", null).code());
+        assertNull("an open Program in a local project stays unchecked", guard.inspectRequest("/create_label", "Startup", null));
+        assertNull("empty selector unchanged", guard.inspectRequest("/create_label", "", null));
+    }
+
+    public void testUnresolvedExplicitTargetAndDryRunTargetAreRefusedByName() throws Exception {
+        owned("Target");
+        current(owned("Mine"));
+        CheckoutGuard.Violation merge = guard.inspectRequest("/merge_program_documentation", "gone", null);
+        assertEquals("program_not_found", merge.code());
+        assertEquals("gone", merge.toResult().get("requested_program"));
+        CheckoutGuard.Violation dry = guard.inspectRequest("/rename_function", "Target", "gone-dry");
+        assertEquals("program_not_found", dry.code());
+        assertEquals("gone-dry", dry.toResult().get("requested_program"));
+    }
+
+    public void testCheckoutRefusalStaysAConflict() throws Exception {
+        readOnlyRevision("Main");
+        assertEquals(409, guard.inspectRequest("/create_label", "Main", null).status());
+    }
+
+    public void testResolvedSelectorStillReachesTheNamedProgramNotTheCurrentOne() throws Exception {
+        owned("libtkelib.so");
+        current(readOnlyRevision("Startup"));
+        assertNull(guard.inspectRequest("/create_label", "libtkelib.so", null));
     }
 
     public void testNoProgramLoadedLeavesTheHandlerToReportIt() {

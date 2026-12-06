@@ -80,6 +80,8 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     private final ThreadLocal<WriteBatchManager.Ticket> admittedWrite = new ThreadLocal<>();
     private final ThreadLocal<String> admittedPath = new ThreadLocal<>();
     private CheckoutGuard checkoutGuard;
+    private static final String ATTR_QUERY = "tke.request.query";
+    private static final String ATTR_BODY = "tke.request.body";
     // Set only while a leased request that edits Program contents is running.
     private final ThreadLocal<Boolean> checkoutScope = new ThreadLocal<>();
     private final StampedLock programLifetime = new StampedLock();
@@ -445,9 +447,10 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         for (EndpointDef ep : scanner.getEndpoints()) {
             safeContext(ep.path(), exchange -> {
                 try {
-                    Map<String, String> query = parseQueryParams(exchange);
-                    Map<String, Object> body = "POST".equalsIgnoreCase(exchange.getRequestMethod())
-                        ? JsonHelper.parseBody(exchange.getRequestBody()) : Map.of();
+                    @SuppressWarnings("unchecked")
+                    Map<String, String> query = (Map<String, String>) exchange.getAttribute(ATTR_QUERY);
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> body = (Map<String, Object>) exchange.getAttribute(ATTR_BODY);
                     if (rejectMissingCheckout(exchange, scanner, ep, query, body)) return;
                     Response response = ep.handler().handle(query, body);
                     if (response instanceof Response.ReadFailure failure && failure.staleProgramHandle()
@@ -474,7 +477,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                         sendResponse(exchange, error);
                     }
                 }
-            });
+            }, exchange -> refuseMisplacedParams(exchange, scanner, ep));
         }
 
         // Store scanner size for dynamic endpoint count reporting
@@ -642,6 +645,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         // --- Analysis Control ---
 
         safeContext("/configure_analyzer", exchange -> {
+            if (refuseQueryProgram(exchange, "/configure_analyzer")) return;
             Map<String, String> params = parsePostParams(exchange);
             if (refuseWithoutCheckout(exchange, checkoutGuard.inspectRequest(
                     "/configure_analyzer", params.get("program"), null))) return;
@@ -654,6 +658,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         // --- Batch Variable Types (headless-specific parsing) ---
 
         safeContext("/batch_set_variable_types", exchange -> {
+            if (refuseQueryProgram(exchange, "/batch_set_variable_types")) return;
             Map<String, String> params = parsePostParams(exchange);
             if (refuseWithoutCheckout(exchange, checkoutGuard.inspectRequest(
                     "/batch_set_variable_types", params.get("program"), null))) return;
@@ -672,6 +677,44 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     }
 
     /**
+     * Reads the request once and refuses, before lease admission, the guard and any transaction, a
+     * parameter sent where the route does not read it: the route's own binding would ignore it, and a
+     * Program selector would then silently fall back to the current Program. The parsed query and body
+     * are handed to the handler through exchange attributes.
+     *
+     * @return true when the request was refused (HTTP 400) and answered
+     */
+    private boolean refuseMisplacedParams(HttpExchange exchange, AnnotationScanner scanner, EndpointDef ep)
+            throws IOException {
+        Map<String, String> query = parseQueryParams(exchange);
+        Map<String, Object> body = "POST".equalsIgnoreCase(exchange.getRequestMethod())
+            ? JsonHelper.parseBody(exchange.getRequestBody()) : Map.of();
+        exchange.setAttribute(ATTR_QUERY, query);
+        exchange.setAttribute(ATTR_BODY, body);
+        AnnotationScanner.Misplacement misplaced = scanner.findMisplaced(ep.path(), query, body);
+        if (misplaced == null) return false;
+        writeResponse(exchange, JsonHelper.toJson(misplaced.toResult()), misplaced.status(),
+            "application/json; charset=UTF-8");
+        return true;
+    }
+
+    /**
+     * Manual routes parse their POST parameters from the body only, so a Program named in the query
+     * would be ignored and the route would act on the current Program.
+     *
+     * @return true when the request was refused (HTTP 400) and answered
+     */
+    private boolean refuseQueryProgram(HttpExchange exchange, String route) throws IOException {
+        String program = parseQueryParams(exchange).get("program");
+        if (program == null || program.trim().isEmpty()) return false;
+        AnnotationScanner.Misplacement misplaced = new AnnotationScanner.Misplacement(route, List.of(
+            new AnnotationScanner.MisplacedParam("program", "query string", "request body", program)));
+        writeResponse(exchange, JsonHelper.toJson(misplaced.toResult()), misplaced.status(),
+            "application/json; charset=UTF-8");
+        return true;
+    }
+
+    /**
      * Admission for edits to a versioned Program: the target is read exactly as the tool's own
      * parameter binding reads it, so aliases, body-versus-query source and the current-Program
      * fallback cannot name a different Program than the one that is checked.
@@ -686,9 +729,10 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         String target = lookup == null ? null : lookup.valueFrom(query, body);
         String dryRunTarget = null;
         if ("POST".equalsIgnoreCase(ep.method()) && "true".equalsIgnoreCase(query.get("dry_run"))) {
-            // The scanner opens its rolled-back dry-run transaction on query "program" (when the tool
-            // declares one) or on the current Program, whatever the tool itself later selects.
-            dryRunTarget = scanner.findParam(ep.path(), "program") == null ? "" : query.get("program");
+            // The scanner opens its rolled-back dry-run transaction on the tool's own "program"
+            // parameter (when it declares one) or on the current Program.
+            String requested = scanner.requestedProgram(ep.path(), query, body);
+            dryRunTarget = requested == null ? "" : requested;
         }
         return refuseWithoutCheckout(exchange, checkoutGuard.inspectRequest(ep.path(), target, dryRunTarget));
     }
@@ -696,7 +740,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     private boolean refuseWithoutCheckout(HttpExchange exchange, CheckoutGuard.Violation violation)
             throws IOException {
         if (violation == null) return false;
-        sendResponse(exchange, JsonHelper.toJson(violation.toResult()), 409);
+        sendResponse(exchange, JsonHelper.toJson(violation.toResult()), violation.status());
         return true;
     }
 
@@ -797,6 +841,18 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
      */
     private com.sun.net.httpserver.HttpContext safeContext(
             String path, com.sun.net.httpserver.HttpHandler handler) {
+        return safeContext(path, handler, null);
+    }
+
+    /** Request-shape refusal that runs after authentication but before write-lease admission. */
+    @FunctionalInterface
+    private interface PreAdmission {
+        /** @return true when the request was refused and the response already sent */
+        boolean refuse(HttpExchange exchange) throws IOException;
+    }
+
+    private com.sun.net.httpserver.HttpContext safeContext(
+            String path, com.sun.net.httpserver.HttpHandler handler, PreAdmission preAdmission) {
         return server.createContext(path, guardProgramLifetime(path, exchange -> {
             if (!isAuthExempt(path)) {
                 com.xebyte.core.SecurityConfig sec = com.xebyte.core.SecurityConfig.getInstance();
@@ -827,6 +883,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                     }
                 }
             }
+            if (preAdmission != null && preAdmission.refuse(exchange)) return;
             WriteBatchManager.Ticket ticket = null;
             if (WriteBatchPolicy.requiresLease(path)) {
                 try {

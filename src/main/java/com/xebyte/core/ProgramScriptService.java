@@ -868,10 +868,23 @@ public class ProgramScriptService {
                         errorMsg.set("Program has no domain file");
                         return;
                     }
+                    // DomainFile.save() writes a new local version whenever the object's
+                    // changed flag is set, even if no database page changed; on a checked-out
+                    // file that makes a later check-in publish an identical version.
+                    if (!program.isChanged()) {
+                        resultData.set(JsonHelper.mapOf(
+                            "success", true,
+                            "program", program.getName(),
+                            "saved", false,
+                            "message", "No unsaved changes; nothing was written"
+                        ));
+                        return;
+                    }
                     df.save(new ConsoleTaskMonitor());
                     resultData.set(JsonHelper.mapOf(
                         "success", true,
                         "program", program.getName(),
+                        "saved", true,
                         "message", "Program saved successfully"
                     ));
                 } catch (Throwable e) {
@@ -944,8 +957,10 @@ public class ProgramScriptService {
                         errors.get().add(info);
                         continue;
                     }
-                    df.save(new ConsoleTaskMonitor());
-                    saved.get().add(info);
+                    if (program.isChanged()) {
+                        df.save(new ConsoleTaskMonitor());
+                        saved.get().add(info);
+                    }
                 } catch (Throwable e) {
                     info.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
                     errors.get().add(info);

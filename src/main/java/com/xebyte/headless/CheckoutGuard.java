@@ -31,8 +31,15 @@ public final class CheckoutGuard {
         private final String path;
         private final boolean dirty;
         private final String message;
+        private final int status;
 
         Violation(String code, String reason, String program, String path, boolean dirty, String message) {
+            this(409, code, reason, program, path, dirty, message);
+        }
+
+        Violation(int status, String code, String reason, String program, String path, boolean dirty,
+                String message) {
+            this.status = status;
             this.code = code;
             this.reason = reason;
             this.program = program;
@@ -42,6 +49,8 @@ public final class CheckoutGuard {
         }
 
         public String code() { return code; }
+        /** HTTP status of the refusal: 409 for a checkout problem, 400 for a selector that names no open Program. */
+        public int status() { return status; }
         public String reason() { return reason; }
         public String message() { return message; }
 
@@ -53,6 +62,7 @@ public final class CheckoutGuard {
             out.put("mutation_applied", false);
             out.put("error", message);
             if (program != null) out.put("program", program);
+            if ("program_not_found".equals(code)) out.put("requested_program", program);
             if (path != null) out.put("path", path);
             out.put("has_unsaved_changes", dirty);
             return out;
@@ -86,19 +96,27 @@ public final class CheckoutGuard {
      * @return null when the request may proceed
      */
     public Violation inspectRequest(String route, String target, String dryRunTarget) {
-        if (!WriteBatchPolicy.requiresProgramCheckout(route) || !serverBound()) {
+        if (!WriteBatchPolicy.requiresProgramCheckout(route)) {
             return null;
         }
-        if (WriteBatchPolicy.isGenericScript(route)) {
+        boolean bound = serverBound();
+        if (bound && WriteBatchPolicy.isGenericScript(route)) {
             return new Violation("script_target_not_isolated", "generic_script", null, null, false,
                 "Scripts run with full access to the shared project, so no single target Program can be "
                     + "verified for an exclusive checkout. Nothing was executed. Use the checked-out "
                     + "Program's own MCP tools, or run the script in a local (not server-bound) project.");
         }
+        // A selector that names a Program must resolve to it. It is refused here, by name, in every
+        // project: the route's own binding could otherwise fall back to the current Program.
         Set<Program> targets = new LinkedHashSet<>();
-        addTarget(targets, target, WriteBatchPolicy.fallsBackToCurrentProgram(route));
+        Violation unresolved = addTarget(targets, target, WriteBatchPolicy.fallsBackToCurrentProgram(route));
+        if (unresolved != null) return unresolved;
         if (dryRunTarget != null) {
-            addTarget(targets, dryRunTarget, true);
+            unresolved = addTarget(targets, dryRunTarget, true);
+            if (unresolved != null) return unresolved;
+        }
+        if (!bound) {
+            return null;
         }
         for (Program program : targets) {
             Violation violation = inspectProgram(program);
@@ -114,24 +132,41 @@ public final class CheckoutGuard {
         if (violation != null) throw new Refused(violation);
     }
 
-    private void addTarget(Set<Program> targets, String name, boolean currentWhenUnresolved) {
-        boolean useCurrent = false;
+    /**
+     * @return a refusal naming the requested Program when a non-empty selector resolves to no open
+     *     Program; null otherwise (an empty selector selects the current Program when the route allows it)
+     */
+    private Violation addTarget(Set<Program> targets, String name, boolean currentWhenEmpty) {
         if (name == null || name.trim().isEmpty()) {
-            useCurrent = true;
-        } else {
-            Program named = provider.getProgram(name);
-            if (named != null) {
-                targets.add(named);
-            } else {
-                // Services that fall back to the current Program for an unknown name must not
-                // be licensed to edit it unchecked.
-                useCurrent = true;
+            if (currentWhenEmpty) {
+                Program current = provider.getCurrentProgram();
+                if (current != null) targets.add(current);
+            }
+            return null;
+        }
+        Program named = provider.getProgram(name);
+        if (named == null) {
+            return unresolvedSelector(name);
+        }
+        targets.add(named);
+        return null;
+    }
+
+    private Violation unresolvedSelector(String name) {
+        StringBuilder open = new StringBuilder();
+        Program[] all = provider.getAllOpenPrograms();
+        if (all != null) {
+            for (Program p : all) {
+                if (p == null) continue;
+                if (open.length() > 0) open.append(", ");
+                open.append(p.getName());
             }
         }
-        if (useCurrent && currentWhenUnresolved) {
-            Program current = provider.getCurrentProgram();
-            if (current != null) targets.add(current);
-        }
+        return new Violation(400, "program_not_found", "unresolved_selector", name, null, false,
+            "Edit refused before any change: the requested Program '" + name + "' is not open, so nothing "
+                + "was modified and no other Program was inspected or edited in its place"
+                + (open.length() > 0 ? ". Open Programs: " + open : "")
+                + ". Load it with /load_program_from_project (or pass an open Program's name) and retry.");
     }
 
     private boolean serverBound() {

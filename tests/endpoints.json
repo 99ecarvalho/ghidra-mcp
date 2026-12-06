@@ -456,7 +456,7 @@
         "comment",
         "keep_checked_out"
       ],
-      "description": "Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state"
+      "description": "Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state. A successful check-in creates exactly one new version; a checkout with no saved change is refused (code no_changes_since_checkout) and creates no version"
     },
     {
       "path": "/checkpoint_write_batch",
