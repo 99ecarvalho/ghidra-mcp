@@ -1,7 +1,7 @@
 {
   "version": "6.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 281,
+  "total_endpoints": 282,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -2702,6 +2702,17 @@
         "keep"
       ],
       "description": "Undo a file checkout; keep defaults to true to preserve saved local work, false intentionally discards it. Headless mode refuses unsaved live edits and requires any supplied repo to match the current server-bound project"
+    },
+    {
+      "path": "/server/version_control/release_orphaned_checkout",
+      "method": "POST",
+      "category": "server",
+      "params": [
+        "repo",
+        "path",
+        "checkout_id"
+      ],
+      "description": "Terminate a server checkout of the authenticated user and this project that the local project does not record (code orphaned_server_checkout). Refuses another user's or project's checkout, any file with a local checkout, and an unknown id; verifies the checkout is gone. Requires a write-batch token; leaves no local edit to lose."
     },
     {
       "path": "/server/version_history",

@@ -101,6 +101,12 @@ def checkout_program(path: str, write_token: str) -> str:
     edit. Returns the native response plus checkout {path, file_id, checkout_id,
     local_version, server_version} when an exclusive checkout is confirmed.
 
+    Refuses with code "orphaned_server_checkout" when the repository already holds a checkout of
+    this file by this user and project that the local project does not record; release it with
+    release_orphaned_checkout. A "repository_unreachable" reply means the outcome is unknown: refresh
+    admission (SPA: ./tke ghidra-mcp access) and inspect get_program_version_control_status first;
+    a checkout is never retried automatically.
+
     Args:
         path: Exact absolute project file path, e.g. "/Main/Delta".
         write_token: The active write-batch capability (never stored or echoed).
@@ -128,6 +134,49 @@ def checkout_program(path: str, write_token: str) -> str:
                         checkout_identity_unconfirmed=True)
         else:
             data["checkout"] = identity
+        return json.dumps(data)
+    return text
+
+
+@mcp.tool()
+def release_orphaned_checkout(path: str, checkout_id: int, write_token: str) -> str:
+    """Terminate a server checkout of this user and project that the local project does not record.
+
+    Use it only after get_program_version_control_status (or a refused checkout_program) reported
+    code "orphaned_server_checkout" with orphaned_checkout {checkout_id, version, project}: an
+    interrupted checkout whose response never arrived, or a lost local checkout record. The file has
+    no local checkout, so no local edit can be discarded. Wraps
+    /server/version_control/release_orphaned_checkout under an active write batch. The server side
+    refuses a checkout of another user or another project, a file that has a local checkout (use
+    undo_checkout), and an unknown id; it verifies that the checkout is gone before reporting success.
+    A "repository_unreachable" reply means the outcome is unknown: refresh admission to the server
+    (SPA: ./tke ghidra-mcp access) and inspect the status before trying again; it is never retried here.
+
+    Args:
+        path: Exact absolute project file path, e.g. "/Main/Delta".
+        checkout_id: The orphaned checkout's id, copied from the status reply.
+        write_token: The active write-batch capability (never stored or echoed).
+    """
+    try:
+        exact_project_path(path)
+        if any(char in path for char in ',"\\') or not isinstance(write_token, str) or not write_token:
+            raise PlanError("path may not contain commas, quotes or backslashes, and write_token is required")
+        if isinstance(checkout_id, bool) or not isinstance(checkout_id, int) or checkout_id <= 0:
+            raise PlanError("checkout_id must be the positive numeric id reported by the status")
+    except PlanError as exc:
+        return json.dumps({"success": False, "error": str(exc)})
+    with write_context.use_token(write_token):
+        text = dispatch.dispatch_post("/server/version_control/release_orphaned_checkout",
+                                      {"path": path, "checkout_id": checkout_id}, retries=1)
+    text = text.replace(write_token, "[REDACTED]")
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    if isinstance(data, dict) and data.get("success") is True:
+        if data.get("released_checkout_id") != checkout_id:
+            data.update(success=False, error="Release response did not confirm the requested checkout id",
+                        release_unconfirmed=True)
         return json.dumps(data)
     return text
 

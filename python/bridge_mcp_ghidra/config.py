@@ -31,6 +31,16 @@ ENDPOINT_TIMEOUTS = {
     "consolidate_duplicate_types": 60,
     "batch_analyze_completeness": 120,
     "apply_function_documentation": 60,
+    # Version control: the server gives up on a silent repository after 60 s without progress
+    # (20 s for reads) and answers with a structured error; wait for that answer. A transfer
+    # that keeps progressing may take longer than these.
+    "checkout": 180,
+    "checkin": 180,
+    "checkin_program": 180,
+    "undo_checkout": 120,
+    "update_program": 180,
+    "release_orphaned_checkout": 120,
+    "get_program_version_control_status": 60,
     "default": 30,
 }
 
@@ -79,6 +89,7 @@ MANAGEMENT_TOOL_NAMES = {
     "resolve_write_plan_step",
     "revise_write_plan_step",
     "checkout_program",
+    "release_orphaned_checkout",
 }
 
 # WinDbg debugger proxy tools (Phase 1+2+3). The standalone debugger server

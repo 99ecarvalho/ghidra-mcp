@@ -935,6 +935,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `server_repository_files` - List files in a server repository folder
 - `server_version_control_checkin` - Check in a version-controlled file; in headless mode uses the current server-bound project's exact path and any supplied repo must match
 - `server_version_control_checkout` - Check out a version-controlled file; headless mode takes an exclusive local DomainFile checkout in the current server-bound project, and any supplied repo must match
+- `server_version_control_release_orphaned_checkout` - Terminate a server checkout of the authenticated user and this project that the local project does not record (code orphaned_server_checkout); the bridge tool is `release_orphaned_checkout(path, checkout_id, write_token)`
 - `server_version_control_undo_checkout` - Undo a file checkout; keep defaults to true to preserve saved local work, false intentionally discards it
 - `server_version_history` - Get version history for a file
 
@@ -1278,6 +1279,29 @@ For a direct batch, call `begin_write_batch`, then `checkout_program(path, write
 with the exact absolute project pathname and the current batch token. Confirm the
 returned exclusive checkout ID before editing. Save and check in the program, then
 end the batch. Editing never acquires a checkout implicitly.
+
+**Repository calls are bounded; an interrupted checkout is recoverable.** Every Ghidra
+Server call made for version control, repository administration and program loading runs
+under a stall watchdog. A call that makes no progress (60 s; 20 s for reads, tunable down
+with `GHIDRA_MCP_REPOSITORY_STALL_SECONDS`) has its repository sockets closed and returns
+`success: false`, `code: "repository_unreachable"` (a mutation also carries
+`mutation_may_have_applied` and `do_not_replay`); the lease is then not busy. Refresh
+admission to the server (behind SPA: `./tke ghidra-mcp access`) and read
+`get_program_version_control_status` before trying again: a checkout, check-in or release
+is never retried automatically, and the server may have acted before it went silent.
+Until the aborted call has unwound, another repository call is refused at once with
+`repository_operation_pending`.
+
+When the server holds a checkout by the authenticated user from this project's location
+that the local project does not record, `get_program_version_control_status` reports
+`code: "orphaned_server_checkout"` with `orphaned_checkout` `{checkout_id, version, project}`,
+and `checkout_program` refuses with the same code instead of creating a second checkout.
+`release_orphaned_checkout(path, checkout_id, write_token)` (route
+`POST /server/version_control/release_orphaned_checkout`, leased) terminates exactly that
+checkout through the project's own repository connection and verifies that it is gone. It
+refuses another user's checkout (`checkout_owner_mismatch`), another project's
+(`checkout_project_mismatch`), an unknown id (`checkout_not_found`) and any file that has a
+local checkout (`local_checkout_present`; use `undo_checkout`), so no local edit can be lost.
 
 **A session that already holds an unpublished edit without a checkout** (accepted by
 an older MCP: checkout then refuses unsaved changes and check-in refuses the missing

@@ -10,7 +10,10 @@ import ghidra.framework.Application;
 import ghidra.framework.HeadlessGhidraApplicationConfiguration;
 import ghidra.framework.client.RepositoryAdapter;
 import ghidra.framework.model.DomainFile;
+import ghidra.framework.model.ProjectLocator;
 import ghidra.framework.remote.User;
+import ghidra.framework.store.CheckoutType;
+import ghidra.framework.store.ItemCheckoutStatus;
 import ghidra.program.database.ProgramDB;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
@@ -98,6 +101,26 @@ public class SharedProjectFixture {
                 } finally {
                     adminProject.close();
                 }
+            } finally {
+                server.disconnect();
+            }
+        } else if (args[1].equals("checkout")) {
+            // Arguments: role, exact file path, project directory, project name. Takes an exclusive
+            // server checkout as that role for the given project location and records no local state:
+            // the state a client leaves behind when it dies after the server granted the checkout.
+            GhidraServerManager server = new GhidraServerManager(
+                "127.0.0.1", 18100, "fixture_" + args[2], passwords.get(args[2]));
+            String connection = server.connect();
+            if (!server.isConnected()) throw new IllegalStateException(connection);
+            try {
+                RepositoryAdapter repository = server.getServerAdapter().getRepository("mcp_fixture");
+                repository.connect();
+                int split = args[3].lastIndexOf('/');
+                ItemCheckoutStatus checkout = repository.checkout(
+                    split == 0 ? "/" : args[3].substring(0, split), args[3].substring(split + 1),
+                    CheckoutType.EXCLUSIVE,
+                    ItemCheckoutStatus.getProjectPath(new ProjectLocator(args[4], args[5]).toString(), false));
+                System.out.println("CHECKOUT " + checkout.getCheckoutId() + " " + checkout.getCheckoutVersion());
             } finally {
                 server.disconnect();
             }

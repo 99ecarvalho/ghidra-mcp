@@ -80,6 +80,7 @@ public final class WriteBatchPolicy {
         "/archive_ingest_function", "/archive_ingest_program",
         "/server/version_control/add", "/server/version_control/checkin",
         "/server/version_control/checkout", "/server/version_control/undo_checkout",
+        "/server/version_control/release_orphaned_checkout",
         "/checkin_program", "/update_program",
         "/create_folder", "/delete_file", "/delete_project", "/move_file", "/move_folder",
         "/exit_ghidra", "/prompt_policy",

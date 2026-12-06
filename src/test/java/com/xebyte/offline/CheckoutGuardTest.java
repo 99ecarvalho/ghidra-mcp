@@ -207,7 +207,8 @@ public class CheckoutGuardTest extends TestCase {
         current(readOnlyRevision("Main"));
         for (String route : new String[] {
                 "/server/version_control/checkout", "/server/version_control/checkin",
-                "/server/version_control/undo_checkout", "/checkin_program", "/update_program",
+                "/server/version_control/undo_checkout",
+                "/server/version_control/release_orphaned_checkout", "/checkin_program", "/update_program",
                 "/checkpoint_write_batch", "/save_program", "/save_all_programs", "/close_program",
                 "/load_program_from_project", "/open_program", "/import_file", "/import_program",
                 "/export_program", "/begin_write_batch", "/get_plate_comment", "/list_functions" }) {

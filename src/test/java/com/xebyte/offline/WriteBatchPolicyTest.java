@@ -23,6 +23,7 @@ public class WriteBatchPolicyTest extends TestCase {
                 "/server/admin/terminate_checkout", "/server/admin/terminate_all_checkouts",
                 "/server/version_control/checkout", "/server/version_control/checkin",
                 "/server/version_control/undo_checkout", "/server/version_control/add",
+                "/server/version_control/release_orphaned_checkout",
                 "/move_file", "/move_folder", "/configure_analyzer", "/batch_set_variable_types",
                 "/disassemble_bytes", "/run_analysis", "/reanalyze", "/archive_ingest_program",
                 "/checkpoint_write_batch" }) {
@@ -87,6 +88,7 @@ public class WriteBatchPolicyTest extends TestCase {
         for (String path : new String[] {
                 "/server/version_control/checkout", "/server/version_control/checkin",
                 "/server/version_control/undo_checkout", "/server/version_control/add",
+                "/server/version_control/release_orphaned_checkout",
                 "/checkin_program", "/update_program", "/checkpoint_write_batch",
                 "/save_program", "/save_all_programs", "/close_program", "/load_program",
                 "/load_program_from_project", "/open_program", "/switch_program", "/import_file",
@@ -107,7 +109,8 @@ public class WriteBatchPolicyTest extends TestCase {
 
     public void testEveryCheckoutExemptionIsLeasedSoItStaysAuditable() {
         // An exemption only exists for routes that already need a lease.
-        for (String path : new String[] {"/server/version_control/checkout", "/checkpoint_write_batch"}) {
+        for (String path : new String[] {"/server/version_control/checkout", "/checkpoint_write_batch",
+                "/server/version_control/release_orphaned_checkout"}) {
             assertTrue(path, WriteBatchPolicy.requiresLease(path));
         }
     }

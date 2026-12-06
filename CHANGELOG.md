@@ -54,6 +54,26 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- Repository calls no longer hang for ever on a silent server (a client whose
+  firewall grant, such as SPA, expired). Version control, repository
+  administration and program loading run under a stall watchdog (60 s without
+  progress, 20 s for reads; `GHIDRA_MCP_REPOSITORY_STALL_SECONDS` lowers it): it
+  closes the repository sockets, which also frees the locks of the blocked
+  thread, and answers `success: false`, `code: "repository_unreachable"`. A
+  mutation carries `mutation_may_have_applied` and `do_not_replay`, the write
+  lease is not left busy, and the error tells the caller to refresh admission and
+  read the version-control status before retrying. Nothing is retried
+  automatically; a call made while an aborted one still unwinds is refused with
+  `repository_operation_pending`. TCP connects are bounded as well.
+- A server checkout of the authenticated user from this project that the local
+  project does not record (an interrupted checkout whose reply never arrived, or a
+  lost local record) is reported by `get_program_version_control_status` and
+  refused by checkout with `code: "orphaned_server_checkout"` (`checkout_id`,
+  `version`, `project`), instead of a second checkout being attempted.
+  The new leased route `/server/version_control/release_orphaned_checkout` and
+  bridge tool `release_orphaned_checkout(path, checkout_id, write_token)`
+  terminate only that checkout, and only while the file has no local checkout; the
+  checkout of another user or project is refused.
 - A parameter sent where its route does not read it is refused with HTTP 400
   and `mutation_applied: false` before write-lease admission, the checkout
   guard and any transaction: a JSON body key for a query parameter (notably

@@ -111,6 +111,8 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
 
         // Initialize Ghidra in headless mode
         initializeGhidra(layout);
+        // Before the first repository connection: stalled RMI calls are aborted through these sockets.
+        TrackingSSLSocketFactory.install();
 
         NamingPolicy.getInstance().setPreserveStructFieldNames(preserveStructFieldNames);
         // Create providers
@@ -547,17 +549,20 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         // --- Server Endpoints ---
 
         safeContext("/server/connect", exchange -> {
-            sendResponse(exchange, serverManager.connect());
+            sendResponse(exchange, serverCall("Server connect", RepositoryOperationGuard.Kind.MUTATION,
+                () -> serverManager.connect()));
         });
 
         // /server/status registered via HeadlessManagementService
 
         safeContext("/server/repositories", exchange -> {
-            sendResponse(exchange, serverManager.listRepositories());
+            sendResponse(exchange, serverCall("List repositories", RepositoryOperationGuard.Kind.READ,
+                () -> serverManager.listRepositories()));
         });
 
         safeContext("/server/disconnect", exchange -> {
-            sendResponse(exchange, serverManager.disconnect());
+            sendResponse(exchange, serverCall("Server disconnect", RepositoryOperationGuard.Kind.MUTATION,
+                () -> serverManager.disconnect()));
         });
 
         safeContext("/server/repository/files", exchange -> {
@@ -565,33 +570,39 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
             String repo = params.get("repo");
             String path = params.get("path");
             if (path == null) path = "/";
-            sendResponse(exchange, serverManager.listRepositoryFiles(repo, path));
+            String listPath = path;
+            sendResponse(exchange, serverCall("List repository files", RepositoryOperationGuard.Kind.READ,
+                () -> serverManager.listRepositoryFiles(repo, listPath)));
         });
 
         safeContext("/server/repository/file", exchange -> {
             Map<String, String> params = parseQueryParams(exchange);
             String repo = params.get("repo");
             String path = params.get("path");
-            sendResponse(exchange, serverManager.getFileInfo(repo, path));
+            sendResponse(exchange, serverCall("Repository file info", RepositoryOperationGuard.Kind.READ,
+                () -> serverManager.getFileInfo(repo, path)));
         });
 
         safeContext("/server/repository/create", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
-            sendResponse(exchange, serverManager.createRepository(params.get("name")));
+            sendResponse(exchange, serverCall("Create repository", RepositoryOperationGuard.Kind.MUTATION,
+                () -> serverManager.createRepository(params.get("name"))));
         });
 
         // --- Version Control ---
 
         safeContext("/server/version_control/checkout", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
-            sendResponse(exchange, withProjectRepository(params.get("repo"),
+            sendResponse(exchange, withProjectRepository(params.get("repo"), "Checkout",
+                RepositoryOperationGuard.Kind.MUTATION,
                 () -> programProvider.checkoutProgram(params.get("path"))));
         });
 
         safeContext("/server/version_control/checkin", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
             boolean keepCheckedOut = parseBooleanOrDefault(params.get("keepCheckedOut"), false);
-            sendResponse(exchange, withProjectRepository(params.get("repo"),
+            sendResponse(exchange, withProjectRepository(params.get("repo"), "Checkin",
+                RepositoryOperationGuard.Kind.MUTATION,
                 () -> programProvider.checkinProgram(
                     params.get("path"), params.get("comment"), keepCheckedOut)));
         });
@@ -599,18 +610,38 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         safeContext("/server/version_control/undo_checkout", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
             boolean keepCopy = parseBooleanOrDefault(params.get("keep"), true);
-            sendResponse(exchange, withProjectRepository(params.get("repo"),
+            sendResponse(exchange, withProjectRepository(params.get("repo"), "Undo checkout",
+                RepositoryOperationGuard.Kind.MUTATION,
                 () -> programProvider.undoCheckoutProgram(params.get("path"), keepCopy)));
+        });
+
+        safeContext("/server/version_control/release_orphaned_checkout", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String idParam = params.getOrDefault("checkout_id", params.get("checkoutId"));
+            long checkoutId;
+            try {
+                checkoutId = Long.parseLong(idParam == null ? "" : idParam.trim());
+            } catch (NumberFormatException invalid) {
+                sendResponse(exchange, JsonHelper.toJson(JsonHelper.mapOf(
+                    "success", false, "code", "invalid_checkout_id", "mutation_applied", false,
+                    "error", "checkout_id must be the numeric id of an orphaned server checkout.")));
+                return;
+            }
+            sendResponse(exchange, withProjectRepository(params.get("repo"), "Release orphaned checkout",
+                RepositoryOperationGuard.Kind.MUTATION,
+                () -> programProvider.releaseOrphanedCheckout(params.get("path"), checkoutId)));
         });
 
         safeContext("/server/version_history", exchange -> {
             Map<String, String> params = parseQueryParams(exchange);
-            sendResponse(exchange, serverManager.getVersionHistory(params.get("repo"), params.get("path")));
+            sendResponse(exchange, serverCall("Version history", RepositoryOperationGuard.Kind.READ,
+                () -> serverManager.getVersionHistory(params.get("repo"), params.get("path"))));
         });
 
         safeContext("/server/checkouts", exchange -> {
             Map<String, String> params = parseQueryParams(exchange);
-            sendResponse(exchange, serverManager.getCheckouts(params.get("repo"), params.get("path")));
+            sendResponse(exchange, serverCall("List checkouts", RepositoryOperationGuard.Kind.READ,
+                () -> serverManager.getCheckouts(params.get("repo"), params.get("path"))));
         });
 
         // --- Admin ---
@@ -619,27 +650,29 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
             Map<String, String> params = parsePostParams(exchange);
             String checkoutIdParam = params.getOrDefault("checkoutId", params.getOrDefault("checkout_id", "0"));
             long checkoutId = Long.parseLong(checkoutIdParam);
-            sendResponse(exchange, serverManager.terminateCheckout(
-                params.get("repo"), params.get("path"), checkoutId));
+            sendResponse(exchange, serverCall("Terminate checkout", RepositoryOperationGuard.Kind.MUTATION,
+                () -> serverManager.terminateCheckout(params.get("repo"), params.get("path"), checkoutId)));
         });
 
         safeContext("/server/admin/terminate_all_checkouts", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
             String folderPath = params.get("path");
             if (folderPath == null) folderPath = "/";
-            sendResponse(exchange, serverManager.terminateAllCheckouts(
-                params.get("repo"), folderPath));
+            String folder = folderPath;
+            sendResponse(exchange, serverCall("Terminate all checkouts", RepositoryOperationGuard.Kind.MUTATION,
+                () -> serverManager.terminateAllCheckouts(params.get("repo"), folder)));
         });
 
         safeContext("/server/admin/users", exchange -> {
-            sendResponse(exchange, serverManager.listServerUsers());
+            sendResponse(exchange, serverCall("List server users", RepositoryOperationGuard.Kind.READ,
+                () -> serverManager.listServerUsers()));
         });
 
         safeContext("/server/admin/set_permissions", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
             int accessLevel = parseIntOrDefault(params.get("accessLevel"), 1);
-            sendResponse(exchange, serverManager.setUserPermissions(
-                params.get("repo"), params.get("user"), accessLevel));
+            sendResponse(exchange, serverCall("Set user permissions", RepositoryOperationGuard.Kind.MUTATION,
+                () -> serverManager.setUserPermissions(params.get("repo"), params.get("user"), accessLevel)));
         });
 
         // --- Analysis Control ---
@@ -811,22 +844,32 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     /**
      * Keep repository validation and the operation under the provider's project
      * lock so a concurrent project switch cannot redirect a validated request.
+     * The whole sequence runs under the repository stall watchdog, which owns the
+     * worker thread that takes the lock: the request thread never holds it while waiting.
      */
-    private String withProjectRepository(String repository,
-            java.util.function.Supplier<Map<String, Object>> operation) {
-        synchronized (programProvider) {
-            HeadlessProgramProvider.ServerBindingInfo binding =
-                programProvider.getProjectServerInfo();
-            if (binding == null || !binding.serverBound) {
-                return JsonHelper.toJson(JsonHelper.mapOf(
-                    "success", false, "error", "Open a server-bound project first."));
+    private String withProjectRepository(String repository, String operationName,
+            RepositoryOperationGuard.Kind kind, java.util.function.Supplier<Map<String, Object>> operation) {
+        return JsonHelper.toJson(programProvider.guardedRepositoryOperation(operationName, kind, () -> {
+            synchronized (programProvider) {
+                HeadlessProgramProvider.ServerBindingInfo binding =
+                    programProvider.getProjectServerInfo();
+                if (binding == null || !binding.serverBound) {
+                    return JsonHelper.mapOf(
+                        "success", false, "error", "Open a server-bound project first.");
+                }
+                if (repository != null && !repository.equals(binding.repoName)) {
+                    return JsonHelper.mapOf(
+                        "success", false, "error", "repo must match the current project's repository.");
+                }
+                return operation.get();
             }
-            if (repository != null && !repository.equals(binding.repoName)) {
-                return JsonHelper.toJson(JsonHelper.mapOf(
-                    "success", false, "error", "repo must match the current project's repository."));
-            }
-            return JsonHelper.toJson(operation.get());
-        }
+        }));
+    }
+
+    /** A server-manager call (its own repository connection) under the same stall watchdog. */
+    private String serverCall(String operationName, RepositoryOperationGuard.Kind kind,
+            java.util.function.Supplier<String> call) {
+        return programProvider.repositoryGuard().run(operationName, kind, call, JsonHelper::toJson);
     }
 
     // ==========================================================================

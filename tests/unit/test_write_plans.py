@@ -926,3 +926,40 @@ def test_checkout_program_flags_an_unidentified_checkout(monkeypatch):
     monkeypatch.setattr(static_tools.dispatch, "dispatch_post", lambda *a, **k: json.dumps({"success": True}))
     reply = json.loads(static_tools.checkout_program("/Main/Delta", "tok"))
     assert reply["success"] is False and reply["checkout_identity_unconfirmed"] and "checkout" not in reply
+
+
+def test_release_orphaned_checkout_validates_before_any_request(environment):
+    for path, checkout_id, token in [("/Delta", 0, "tok"), ("/Delta", -3, "tok"), ("/Delta", True, "tok"),
+                                     ("/Delta", "7", "tok"), ("Delta", 7, "tok"), ("/Delta", 7, ""),
+                                     ("/a,b", 7, "tok")]:
+        reply = json.loads(static_tools.release_orphaned_checkout(path, checkout_id, token))
+        assert reply["success"] is False and not environment.calls, (path, checkout_id, token)
+
+
+def test_release_orphaned_checkout_posts_the_id_under_the_lease_and_confirms_it(monkeypatch):
+    seen = []
+
+    def post(endpoint, data, **kwargs):
+        seen.append((endpoint, data, write_context.current_token()))
+        return json.dumps({"success": True, "released_checkout_id": data["checkout_id"], "echo": "lease-secret"})
+
+    monkeypatch.setattr(static_tools.dispatch, "dispatch_post", post)
+    reply = json.loads(static_tools.release_orphaned_checkout("/Main/Delta", 7, "lease-secret"))
+    assert seen == [("/server/version_control/release_orphaned_checkout",
+                     {"path": "/Main/Delta", "checkout_id": 7}, "lease-secret")]
+    assert reply["success"] is True and "lease-secret" not in json.dumps(reply)
+    assert write_context.current_token() is None
+
+
+def test_release_orphaned_checkout_never_claims_an_unconfirmed_release(monkeypatch):
+    monkeypatch.setattr(static_tools.dispatch, "dispatch_post",
+                        lambda *a, **k: json.dumps({"success": True, "released_checkout_id": 8}))
+    reply = json.loads(static_tools.release_orphaned_checkout("/Main/Delta", 7, "tok"))
+    assert reply["success"] is False and reply["release_unconfirmed"] is True
+
+
+def test_release_orphaned_checkout_passes_a_refusal_through_unchanged(monkeypatch):
+    refusal = json.dumps({"success": False, "code": "checkout_owner_mismatch", "mutation_applied": False})
+    monkeypatch.setattr(static_tools.dispatch, "dispatch_post", lambda *a, **k: refusal)
+    assert static_tools.release_orphaned_checkout("/Main/Delta", 7, "tok") == refusal
+
