@@ -40,6 +40,7 @@ public class AnnotationScanner {
     private final List<ToolDescriptor> descriptors = new ArrayList<>();
     private final ProgramProvider programProvider;
     private final Map<String, Map<String, ParamLookup>> paramLookups = new HashMap<>();
+    private final Set<String> postPaths = new HashSet<>();
 
     /** Where a tool reads one declared parameter from, with the names its binding accepts. */
     public record ParamLookup(List<String> names, ParamSource source) {
@@ -61,6 +62,67 @@ public class AnnotationScanner {
             return null;
         }
     }
+
+    /** One parameter sent where the route does not read it. */
+    public record MisplacedParam(String name, String sentIn, String expectedIn, String value) {}
+
+    /**
+     * A request that supplies a parameter in the query string or JSON body that the route reads
+     * from the other place. Binding would ignore the value silently, and a Program selector would
+     * then fall back to the current Program, so the request must be refused before it runs.
+     */
+    public record Misplacement(String route, List<MisplacedParam> params) {
+        /** HTTP status of the refusal. */
+        public int status() {
+            return 400;
+        }
+
+        public String message() {
+            StringBuilder sb = new StringBuilder("Request refused before any change: route ").append(route);
+            for (MisplacedParam p : params) {
+                sb.append(" reads '").append(p.name()).append("' from the ").append(p.expectedIn())
+                    .append(", but it was sent in the ").append(p.sentIn())
+                    .append(" (value '").append(p.value()).append("')")
+                    .append(" and would be ignored")
+                    .append(SELECTOR_NAMES.contains(p.name())
+                        ? " (the route would act on the current Program instead of '" + p.value() + "')" : "")
+                    .append(';');
+            }
+            sb.setLength(sb.length() - 1);
+            return sb.append(". Nothing was executed. Send each parameter where the route's schema source says.")
+                .toString();
+        }
+
+        /** The HTTP response body. */
+        public Map<String, Object> toResult() {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("success", false);
+            out.put("code", "param_in_wrong_source");
+            out.put("mutation_applied", false);
+            out.put("error", message());
+            out.put("route", route);
+            for (MisplacedParam p : params) {
+                if (SELECTOR_NAMES.contains(p.name())) {
+                    out.put("requested_program", p.value());
+                    break;
+                }
+            }
+            List<Map<String, Object>> list = new ArrayList<>();
+            for (MisplacedParam p : params) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("name", p.name());
+                m.put("sent_in", p.sentIn());
+                m.put("expected_in", p.expectedIn());
+                m.put("value", p.value());
+                list.add(m);
+            }
+            out.put("misplaced_parameters", list);
+            return out;
+        }
+    }
+
+    /** Parameters that select the Program an edit lands on. */
+    private static final Set<String> SELECTOR_NAMES = Set.of("program", "target", "source");
 
     /**
      * Scan the given service instances for {@link McpTool}-annotated methods.
@@ -96,6 +158,50 @@ public class AnnotationScanner {
     public ParamLookup findParam(String path, String name) {
         Map<String, ParamLookup> params = paramLookups.get(path);
         return params == null ? null : params.get(name);
+    }
+
+    /**
+     * Parameters of the tool registered at {@code path} that the request supplies in the wrong
+     * place: a JSON body key for a parameter the tool reads from the query (this includes
+     * {@code program}), a query key for a parameter it reads from the body, and a body
+     * {@code dry_run} for a POST tool that has no declared {@code dry_run}. A value that is also
+     * supplied identically where the tool reads it is harmless and not reported; null and blank
+     * values count as absent.
+     *
+     * @return null when every supplied parameter is where the tool reads it
+     */
+    public Misplacement findMisplaced(String path, Map<String, String> query, Map<String, Object> body) {
+        Map<String, ParamLookup> lookups = paramLookups.get(path);
+        if (lookups == null) return null;
+        List<MisplacedParam> found = new ArrayList<>();
+        for (String declared : new TreeSet<>(lookups.keySet())) {
+            ParamLookup lookup = lookups.get(declared);
+            for (String name : lookup.names()) {
+                if (lookup.source() == ParamSource.QUERY) {
+                    String sent = present(body.get(name));
+                    if (sent != null && !sent.equals(query.get(name))) {
+                        found.add(new MisplacedParam(name, "JSON body", "query string", sent));
+                    }
+                } else {
+                    String sent = present(query.get(name));
+                    if (sent != null && !sent.equals(present(body.get(name)))) {
+                        found.add(new MisplacedParam(name, "query string", "JSON body", sent));
+                    }
+                }
+            }
+        }
+        if (postPaths.contains(path) && !lookups.containsKey("dry_run")
+                && "true".equalsIgnoreCase(present(body.get("dry_run")))
+                && !"true".equalsIgnoreCase(query.get("dry_run"))) {
+            found.add(new MisplacedParam("dry_run", "JSON body", "query string", "true"));
+        }
+        return found.isEmpty() ? null : new Misplacement(path, found);
+    }
+
+    private static String present(Object value) {
+        if (value == null) return null;
+        String text = String.valueOf(value);
+        return text.trim().isEmpty() ? null : text;
     }
 
     /** Returns all tool descriptors (for schema generation). */
@@ -144,6 +250,7 @@ public class AnnotationScanner {
                     lookups.put(binding.param.value(), new ParamLookup(names, binding.param.source()));
                 }
                 paramLookups.put(tool.path(), lookups);
+                if ("POST".equalsIgnoreCase(tool.method())) postPaths.add(tool.path());
                 // Use @McpTool.category if set, otherwise fall back to @McpToolGroup or class name
                 String category = (tool.category() != null && !tool.category().isEmpty())
                     ? tool.category() : groupCategory;
@@ -185,6 +292,12 @@ public class AnnotationScanner {
         boolean isWrite = "POST".equalsIgnoreCase(tool.method());
         return (query, body) -> {
             try {
+                // Backstop for front-ends that do not refuse earlier: a parameter sent where this
+                // tool does not read it is never silently dropped (a Program selector would fall
+                // back to the current Program).
+                Misplacement misplaced = findMisplaced(tool.path(), query, body);
+                if (misplaced != null) return Response.err(misplaced.message());
+
                 Object[] args = new Object[bindings.length];
                 for (int i = 0; i < bindings.length; i++) {
                     if (bindings[i] != null) {
@@ -194,7 +307,18 @@ public class AnnotationScanner {
 
                 // Dry-run support: wrap POST endpoints in a transaction that always rolls back
                 if (isWrite && "true".equalsIgnoreCase(query.get("dry_run")) && programProvider != null) {
-                    Program program = resolveProgramForDryRun(bindings, query);
+                    String requested = requestedProgram(tool.path(), query, body);
+                    Program program;
+                    if (requested != null) {
+                        program = programProvider.getProgram(requested);
+                        if (program == null) {
+                            // Never run the tool for real because the dry-run Program is missing.
+                            return Response.err("Program not found: " + requested
+                                + ". Dry run refused; nothing was executed.");
+                        }
+                    } else {
+                        program = programProvider.getCurrentProgram();
+                    }
                     if (program != null) {
                         int tx = program.startTransaction("[DRY RUN] " + tool.path());
                         try {
@@ -222,21 +346,12 @@ public class AnnotationScanner {
     }
 
     /**
-     * Resolve the Program for dry-run wrapping by finding the "program" param binding.
+     * The non-blank value the tool's own {@code program} binding reads (its source and aliases),
+     * or null when the tool declares no such parameter or the request leaves it empty.
      */
-    private Program resolveProgramForDryRun(ParamBinding[] bindings, Map<String, String> query) {
-        // Look for a @Param(value = "program") binding
-        for (ParamBinding binding : bindings) {
-            if (binding != null && "program".equals(binding.param.value())) {
-                String programName = query.get("program");
-                if (programName != null && !programName.isEmpty()) {
-                    return programProvider.getProgram(programName);
-                }
-                break;
-            }
-        }
-        // Fall back to current program
-        return programProvider.getCurrentProgram();
+    public String requestedProgram(String path, Map<String, String> query, Map<String, Object> body) {
+        ParamLookup lookup = findParam(path, "program");
+        return lookup == null ? null : present(lookup.valueFrom(query, body));
     }
 
     /**
