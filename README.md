@@ -1292,6 +1292,18 @@ is never retried automatically, and the server may have acted before it went sil
 Until the aborted call has unwound, another repository call is refused at once with
 `repository_operation_pending`.
 
+Bytes moving on a repository socket count as progress, so a slow but live link is not
+aborted (the SDK sends no progress while a file is uploaded). Reads of an open versioned
+Program, which fetch pages from the server, are bounded too: after 20 s without a byte the
+request ends with HTTP 503 `repository_unreachable` (`read_only: true`) and only that
+thread's sockets are closed; repeat the read when the route is back. The repository health
+probe aborts a silent sample after 10 s, so `/health` recovers without an MCP restart.
+A publication cut off mid-upload leaves a truncated item on Ghidra Server (listed as version 1,
+creation checkout still open) until the server restarts: the result carries
+`partial_server_item_possible`, `get_program_version_control_status` reports `incomplete_upload`
+(`code: "incomplete_server_item"`), and publish and checkout refuse it. Ask the repository
+administrator to restart the server, then publish again.
+
 When the server holds a checkout by the authenticated user from this project's location
 that the local project does not record, `get_program_version_control_status` reports
 `code: "orphaned_server_checkout"` with `orphaned_checkout` `{checkout_id, version, project}`,

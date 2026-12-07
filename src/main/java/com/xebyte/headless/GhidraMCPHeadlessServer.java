@@ -454,12 +454,33 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> body = (Map<String, Object>) exchange.getAttribute(ATTR_BODY);
                     if (rejectMissingCheckout(exchange, scanner, ep, query, body)) return;
-                    Response response = ep.handler().handle(query, body);
-                    if (response instanceof Response.ReadFailure failure && failure.staleProgramHandle()
-                            && RECOVERABLE_READS.contains(ep.path()) && admittedWrite.get() == null
-                            && !"true".equalsIgnoreCase(query.get("dry_run"))) {
-                        response = recoverAndRead(ep, query, body, failure);
+                    Response response = null;
+                    Exception handlerFailure = null;
+                    Map<String, Object> unreachable = null;
+                    // A read of an open versioned Program fetches pages from the server on this thread.
+                    // A silent route must end in a structured error, not hold the request (and the
+                    // Program's lifetime lock) for ever. Leased writes work on the local checkout.
+                    try (RepositoryOperationGuard.Watch watch = admittedWrite.get() != null ? null
+                            : programProvider.repositoryGuard().watchRead(ep.path())) {
+                        try {
+                            response = ep.handler().handle(query, body);
+                            if (response instanceof Response.ReadFailure failure && failure.staleProgramHandle()
+                                    && RECOVERABLE_READS.contains(ep.path()) && admittedWrite.get() == null
+                                    && (watch == null || watch.abortResult() == null)
+                                    && !"true".equalsIgnoreCase(query.get("dry_run"))) {
+                                response = recoverAndRead(ep, query, body, failure);
+                            }
+                        } catch (Exception e) {
+                            handlerFailure = e;
+                        }
+                        if (watch != null) unreachable = watch.abortResult();
                     }
+                    if (unreachable != null) {
+                        writeResponse(exchange, JsonHelper.toJson(unreachable), 503,
+                            "application/json; charset=UTF-8");
+                        return;
+                    }
+                    if (handlerFailure != null) throw handlerFailure;
                     if (response instanceof Response.ReadFailure && admittedWrite.get() == null) {
                         writeResponse(exchange, response.toJson(), 503, "application/json; charset=UTF-8");
                     } else if (response instanceof Response.Err && "/get_bulk_xrefs".equals(ep.path())) {
