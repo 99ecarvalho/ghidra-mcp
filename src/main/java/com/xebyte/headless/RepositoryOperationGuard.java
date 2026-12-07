@@ -4,8 +4,12 @@ import ghidra.util.Msg;
 import ghidra.util.exception.CancelledException;
 import ghidra.util.task.ConsoleTaskMonitor;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -28,6 +32,13 @@ import java.util.function.Supplier;
  *
  * <p>While an abandoned worker is still unwinding, new guarded operations are refused at once with
  * {@code repository_operation_pending} instead of queueing behind its locks.
+ *
+ * <p>Bytes that move on a repository socket count as progress too: the SDK reports no progress for the
+ * upload of a new file or for a lazy page fetch, so a slow link that keeps moving data must not look
+ * like a silent one. Work that runs on a thread the guard did not start (the HTTP request thread of a
+ * read, the repository health probe) is bounded by {@link #watch}: the thread keeps running, and when it
+ * sits inside one socket call without a single byte for the stall time, only the sockets it waits on are
+ * closed.
  */
 final class RepositoryOperationGuard {
     static final String UNREACHABLE = "repository_unreachable";
@@ -39,7 +50,48 @@ final class RepositoryOperationGuard {
     private static final long DEFAULT_HARD_CAP_SECONDS = 1200;
     private static final long ABORT_GRACE_MILLIS = 2000;
     private static final long REAP_INTERVAL_MILLIS = 500;
+    private static final long WATCH_POLL_MILLIS = 250;
     private static final long REAP_LIMIT_MILLIS = 600_000;
+
+    /**
+     * What the guard knows about repository socket traffic, per thread. The production implementation is
+     * {@link TrackingSSLSocketFactory}; none means progress is reported only through {@link #monitor()}.
+     */
+    interface SocketActivity {
+        /** Time the thread has spent inside one socket call that has not returned; 0 when it is in none. */
+        long blockedNanos(Thread thread);
+
+        /** {@link System#nanoTime()} at which bytes last moved for the thread, or {@link Long#MIN_VALUE}. */
+        long lastProgressNanos(Thread thread);
+
+        /** Close the sockets the thread has been blocked on for at least {@code minBlockedNanos}; returns how many. */
+        int abortBlocked(Thread thread, long minBlockedNanos);
+
+        /** The thread may use sockets again. */
+        void release(Thread thread);
+
+        SocketActivity NONE = new SocketActivity() {
+            @Override public long blockedNanos(Thread thread) { return 0; }
+            @Override public long lastProgressNanos(Thread thread) { return Long.MIN_VALUE; }
+            @Override public int abortBlocked(Thread thread, long minBlockedNanos) { return 0; }
+            @Override public void release(Thread thread) { }
+        };
+
+        SocketActivity TRACKED = new SocketActivity() {
+            @Override public long blockedNanos(Thread thread) {
+                return TrackingSSLSocketFactory.blockedNanos(thread);
+            }
+            @Override public long lastProgressNanos(Thread thread) {
+                return TrackingSSLSocketFactory.lastProgressNanos(thread);
+            }
+            @Override public int abortBlocked(Thread thread, long minBlockedNanos) {
+                return TrackingSSLSocketFactory.abortBlocked(thread, minBlockedNanos);
+            }
+            @Override public void release(Thread thread) {
+                TrackingSSLSocketFactory.release(thread);
+            }
+        };
+    }
 
     /** READ: short metadata calls. TRANSFER: may move data but changes no server state. MUTATION: changes server state. */
     enum Kind { READ, TRANSFER, MUTATION }
@@ -51,7 +103,11 @@ final class RepositoryOperationGuard {
     private final long hardCapNanos;
     private final long graceMillis;
     private final IntSupplier abort;
+    private final SocketActivity sockets;
+    private final long pollMillis;
     private final ActivityMonitor monitor = new ActivityMonitor();
+    private final Set<Watch> watches = new LinkedHashSet<>();
+    private Thread watcher;
     private Operation abandoned;
 
     /**
@@ -59,6 +115,16 @@ final class RepositoryOperationGuard {
      */
     RepositoryOperationGuard(long readStallMillis, long mutationStallMillis, long hardCapMillis,
             long graceMillis, IntSupplier abort) {
+        this(readStallMillis, mutationStallMillis, hardCapMillis, graceMillis, abort, SocketActivity.NONE);
+    }
+
+    /**
+     * @param sockets per-thread socket traffic: progress for guarded operations, stall detection for {@link #watch}
+     */
+    RepositoryOperationGuard(long readStallMillis, long mutationStallMillis, long hardCapMillis,
+            long graceMillis, IntSupplier abort, SocketActivity sockets) {
+        this.sockets = sockets;
+        this.pollMillis = Math.max(20, Math.min(WATCH_POLL_MILLIS, readStallMillis / 4));
         this.readStallNanos = TimeUnit.MILLISECONDS.toNanos(readStallMillis);
         this.mutationStallNanos = TimeUnit.MILLISECONDS.toNanos(mutationStallMillis);
         this.hardCapNanos = TimeUnit.MILLISECONDS.toNanos(hardCapMillis);
@@ -67,7 +133,7 @@ final class RepositoryOperationGuard {
     }
 
     /** Production bounds; {@code GHIDRA_MCP_REPOSITORY_STALL_SECONDS} lowers the mutation stall (and reads with it). */
-    static RepositoryOperationGuard fromEnvironment(IntSupplier abort) {
+    static RepositoryOperationGuard fromEnvironment(IntSupplier abort, SocketActivity sockets) {
         long mutation = DEFAULT_MUTATION_STALL_SECONDS;
         String configured = System.getenv(STALL_ENV);
         if (configured != null && !configured.isBlank()) {
@@ -80,7 +146,12 @@ final class RepositoryOperationGuard {
         }
         long read = Math.min(DEFAULT_READ_STALL_SECONDS, mutation);
         return new RepositoryOperationGuard(read * 1000, mutation * 1000,
-            DEFAULT_HARD_CAP_SECONDS * 1000, ABORT_GRACE_MILLIS, abort);
+            DEFAULT_HARD_CAP_SECONDS * 1000, ABORT_GRACE_MILLIS, abort, sockets);
+    }
+
+    /** The bound for a read, see {@link #watch}. */
+    long readStallMillis() {
+        return TimeUnit.NANOSECONDS.toMillis(readStallNanos);
     }
 
     /** Progress sink for the SDK calls of the running guarded operation; inert on other threads. */
@@ -119,6 +190,7 @@ final class RepositoryOperationGuard {
         op.task = task;
         Thread worker = new Thread(task, "ghidra-mcp-repository-" + operation.replace(' ', '-'));
         worker.setDaemon(true);
+        op.worker = worker;
         worker.start();
 
         long stallNanos = kind == Kind.READ ? readStallNanos : mutationStallNanos; // transfers tick the monitor
@@ -126,6 +198,7 @@ final class RepositoryOperationGuard {
         try {
             while (true) {
                 long now = System.nanoTime();
+                op.noteSocketProgress(sockets.lastProgressNanos(worker));
                 long wait = Math.min(op.lastActivity - now + stallNanos, op.startedAt - now + hardCapNanos);
                 if (wait <= 0) break;
                 try {
@@ -146,6 +219,114 @@ final class RepositoryOperationGuard {
             if (interrupted) Thread.currentThread().interrupt();
         }
         return failure.apply(abandon(op, stallNanos, interrupted));
+    }
+
+    /**
+     * Bound the repository traffic of the calling thread without moving the work to another thread: a read
+     * of an open versioned Program fetches database pages from the server on the request thread, and the
+     * repository health probe calls the server on its own thread. When the thread waits inside one socket
+     * call for {@code stallMillis} without a byte, the watchdog closes the sockets it waits on, which
+     * frees it with an I/O error, and the watch reports {@code repository_unreachable}
+     * ({@link Watch#abortResult()}). Sockets of other threads, including the repository event long-poll,
+     * are not touched, and the thread cannot start a new connection until the watch is closed.
+     * Threads that are not blocked on a socket (a long decompilation) are never aborted.
+     *
+     * <p>A thread the guard itself runs (see {@link #run}) is bounded by that call; watching it is a no-op.
+     */
+    Watch watch(String operation, long stallMillis) {
+        Watch watch = new Watch(operation, Thread.currentThread(), TimeUnit.MILLISECONDS.toNanos(stallMillis));
+        if (CURRENT.get() != null) return watch;
+        synchronized (watches) {
+            watches.add(watch);
+            if (watcher == null) {
+                watcher = new Thread(this::watchLoop, "ghidra-mcp-repository-watchdog");
+                watcher.setDaemon(true);
+                watcher.start();
+            }
+            watches.notifyAll();
+        }
+        return watch;
+    }
+
+    /** {@link #watch} with the bound for reads. */
+    Watch watchRead(String operation) {
+        return watch(operation, readStallMillis());
+    }
+
+    private void watchLoop() {
+        try {
+            while (true) {
+                List<Watch> active;
+                synchronized (watches) {
+                    while (watches.isEmpty()) watches.wait();
+                    active = new ArrayList<>(watches);
+                }
+                for (Watch watch : active) watch.check();
+                synchronized (watches) {
+                    if (!watches.isEmpty()) watches.wait(pollMillis);
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** A thread under {@link #watch}; close it when the bounded work ends. */
+    final class Watch implements AutoCloseable {
+        private final String operation;
+        private final Thread thread;
+        private final long stallNanos;
+        private Map<String, Object> aborted;
+        private boolean closed;
+
+        private Watch(String operation, Thread thread, long stallNanos) {
+            this.operation = operation;
+            this.thread = thread;
+            this.stallNanos = stallNanos;
+        }
+
+        // Held across the abort: the freed thread asks for the result at once, and must find it.
+        private synchronized void check() {
+            if (aborted != null || closed) return;
+            long blocked = sockets.blockedNanos(thread);
+            if (blocked < stallNanos) return;
+            int closedSockets = sockets.abortBlocked(thread, stallNanos);
+            if (closedSockets == 0) return;
+            long silentSeconds = TimeUnit.NANOSECONDS.toSeconds(blocked);
+            Msg.warn(RepositoryOperationGuard.this, "Repository traffic of '" + operation + "' made no progress for "
+                + silentSeconds + " s; aborted " + closedSockets + " socket(s)");
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("success", false);
+            out.put("code", UNREACHABLE);
+            out.put("operation", operation);
+            out.put("silent_seconds", silentSeconds);
+            out.put("aborted_sockets", closedSockets);
+            out.put("read_only", true);
+            out.put("error", "The repository did not answer for " + silentSeconds + " s while '" + operation
+                + "' read data from the server; the call was aborted. Nothing was written, and the open "
+                + "Program was not changed.");
+            out.put("hint", "Refresh admission to the server (SPA: ./tke ghidra-mcp access), then repeat the "
+                + "request: pages already fetched stay cached, and the Program needs no reopening.");
+            aborted = out;
+        }
+
+        /** The structured failure when the watchdog aborted this thread's sockets, else null. */
+        synchronized Map<String, Object> abortResult() {
+            return aborted;
+        }
+
+        @Override
+        public void close() {
+            synchronized (watches) {
+                watches.remove(this);
+            }
+            boolean wasAborted;
+            synchronized (this) {
+                closed = true;
+                wasAborted = aborted != null;
+            }
+            if (wasAborted) sockets.release(thread);
+        }
     }
 
     private Map<String, Object> abandon(Operation op, long stallNanos, boolean interrupted) {
@@ -230,6 +411,11 @@ final class RepositoryOperationGuard {
         final long startedAt = System.nanoTime();
         volatile long lastActivity = startedAt;
         FutureTask<?> task;
+        Thread worker;
+
+        void noteSocketProgress(long movedAt) {
+            if (movedAt != Long.MIN_VALUE && movedAt - lastActivity > 0) lastActivity = movedAt;
+        }
 
         Operation(String name, Kind kind) {
             this.name = name;

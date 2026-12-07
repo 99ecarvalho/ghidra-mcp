@@ -25,6 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from stalled_route import StalledRoute
+
 
 @unittest.skipUnless(os.environ.get("GHIDRA_SHARED_TEST_CLASSPATH"), "opt-in SDK integration fixture")
 class TestSharedProjectVersionControl(unittest.TestCase):
@@ -36,9 +38,12 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         cls.processes = {}
         cls.tokens = {}
         cls.logs = []
+        cls.http_timeout = 15
+        cls.route = StalledRoute()
         cls.temporary = tempfile.TemporaryDirectory(prefix="ghidra-mcp-shared-", dir=os.environ.get("TKE_SCRATCH"))
         cls.root = Path(cls.temporary.name)
         self.addCleanup(cls.cleanup)
+        self.addCleanup(cls.route.reset)
         cls.passwords = {role: secrets.token_hex(24) for role in ("admin", "a", "b", "reader")}
         password_file = cls.root / "passwords.json"
         password_file.write_text(json.dumps(cls.passwords))
@@ -152,7 +157,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
             headers["X-Ghidra-Write-Token"] = token
         request = urllib.request.Request(url, data=data, headers=headers)
         try:
-            response = cls.opener.open(request, timeout=15)
+            response = cls.opener.open(request, timeout=cls.http_timeout)
         except urllib.error.HTTPError as error:
             response = error
         with response:
@@ -911,6 +916,154 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.assertEqual(after["checkouts"], [], after)
         self.ok(self.checkout("a", "/Alpha"))
         self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Alpha", "keep": False}))
+
+    # --- A route that drops: health, lazy reads and a slow large transfer ------------------------------
+
+    def restart_client_a(self, stall_seconds="3"):
+        """Client a with a short stall bound, so that the bound itself can be tested in seconds."""
+        client = self.processes["a"]
+        client.terminate()
+        client.wait(timeout=15)
+        with mock.patch.dict(os.environ, {"GHIDRA_MCP_REPOSITORY_STALL_SECONDS": stall_seconds}):
+            self.start_client("a")
+
+    def health_status(self):
+        return self.call_response("a", "/health")[0]
+
+    @unittest.skipUnless(StalledRoute.available(), "iptables, tc and ss are needed to break the route")
+    def test_health_recovers_when_a_dropped_route_returns_without_a_restart(self):
+        self.restart_client_a()
+        self.assertEqual(self.health_status(), 200)
+        self.route.drop()
+        dropped = time.monotonic()
+        self.wait_for(lambda: self.health_status() == 503, "health reports the dropped route")
+        self.assertLess(time.monotonic() - dropped, 6)
+        time.sleep(5)  # longer than the probe's stall bound: its blocked call must have been aborted
+        self.assertEqual(self.health_status(), 503)
+        # The route is back for new connections; the connections that existed when it dropped stay dead,
+        # as with a firewall that lost its state. A probe still waiting on one would never recover.
+        self.route.restore(connections_lost=True)
+        returned = time.monotonic()
+        self.wait_for(lambda: self.health_status() == 200, "health recovers after the route returns")
+        self.assertLess(time.monotonic() - returned, 15)
+        self.assertEqual(self.call("a", "/health")["repository_status"], "connected")
+        self.ok(self.call("a", "/get_program_version_control_status", path="/Alpha"))
+
+    @unittest.skipUnless(StalledRoute.available(), "iptables, tc and ss are needed to break the route")
+    def test_lazy_read_of_an_open_versioned_program_fails_fast_and_recovers(self):
+        self.restart_client_a()
+        self.load("a", "/Alpha")  # opened read-only at the published version: pages arrive on demand
+        self.route.drop()
+        self.route.restore(connections_lost=True)  # new connections work, the open Program's one does not
+        started = time.monotonic()
+        failures = []
+        for endpoint, query in (("/list_functions", {}), ("/get_xrefs_to", {"address": "1000"}),
+                                ("/decompile_function", {"address": "1000"})):
+            status, reply = self.call_response("a", endpoint, program="Alpha", **query)
+            failures.append((endpoint, status, reply))
+            if status != 200:
+                break
+        elapsed = time.monotonic() - started
+        endpoint, status, reply = failures[-1]
+        self.assertEqual(status, 503, failures)
+        self.assertEqual(reply["code"], "repository_unreachable", reply)
+        self.assertIs(reply["read_only"], True, reply)
+        self.assertGreaterEqual(reply["aborted_sockets"], 1, reply)
+        self.assertNotIn("mutation_may_have_applied", reply)
+        self.assertLess(elapsed, 12, "the read waited for the silent repository")
+        # The route is whole again: the very same Program, never reopened, serves the same read.
+        self.route.reset()
+        self.wait_for(lambda: self.health_status() == 200, "health after the route returns")
+        status, reply = self.call_response("a", endpoint, program="Alpha", **query)
+        self.assertEqual(status, 200, reply)
+        self.assertIn("GetInitialValue", json.dumps(self.call("a", "/list_functions", program="Alpha")))
+
+    def stage_private_program(self, name, megabytes):
+        client = self.processes["a"]
+        client.terminate()
+        client.wait(timeout=15)
+        self.run_java("private", "com.xebyte.fixtures.SharedProjectFixture", str(self.root), "private",
+                      "a", name, str(megabytes))
+        self.restart_client_a()
+        type(self).http_timeout = 60
+
+    def server_lists(self, path):
+        """Whether the server lists the item, asked by a fresh connection (the listing of a running client is cached)."""
+        output = self.run_java("inspect", "com.xebyte.fixtures.SharedProjectFixture", str(self.root), "inspect",
+                               "a", path)
+        listing = [line for line in output.splitlines() if line.startswith("LISTING ")][-1].split()[1:]
+        return path.lstrip("/") in listing
+
+    def repository_items(self):
+        """The items on the server, as a second connection sees them."""
+        self.call("a", "/server/connect", {})
+        listing = self.call("a", "/server/repository/files", repo="mcp_fixture", path="/")
+        return {item["name"]: item for item in listing["files"]}
+
+    @unittest.skipUnless(StalledRoute.available(), "iptables, tc and ss are needed to break the route")
+    def test_slow_but_moving_upload_is_not_aborted_and_a_dead_one_leaves_no_version(self):
+        self.route.wan_like()
+        self.stage_private_program("Large", 5)
+        # 5 MiB at 600 KiB/s takes about 9 s: three times the stall bound, with no monitor tick from the SDK.
+        self.route.throttle(600)
+        started = time.monotonic()
+        published = self.call("a", "/server/version_control/add", {"path": "/Large", "comment": "slow"})
+        slow = time.monotonic() - started
+        self.assertTrue(published.get("success"), published)
+        self.assertEqual(published["status"], "published", published)
+        self.assertGreater(slow, 5, "the transfer was meant to outlast the stall bound")
+        print(f"5 MiB published through a 600 KiB/s link in {slow:.1f}s with a 3 s stall bound", flush=True)
+        self.assertEqual(self.repository_items()["Large"]["version"], 1)
+        self.route.unthrottle()
+
+        # A second file: the route dies in the middle of its upload.
+        self.processes["a"].terminate()
+        self.processes["a"].wait(timeout=15)
+        self.run_java("private", "com.xebyte.fixtures.SharedProjectFixture", str(self.root), "private",
+                      "a", "Second", "5")
+        self.restart_client_a()
+        self.route.throttle(300)
+        result = {}
+        upload = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        pending = upload.submit(self.call, "a", "/server/version_control/add", {"path": "/Second"})
+        time.sleep(4)  # well inside the transfer (about 17 s at this rate)
+        self.route.drop()
+        dropped = time.monotonic()
+        result = pending.result(timeout=40)
+        aborted_in = time.monotonic() - dropped
+        self.assertFalse(result.get("success"), result)
+        self.assertEqual(result["code"], "repository_unreachable", result)
+        self.assertIs(result["mutation_may_have_applied"], True, result)
+        self.assertIs(result["do_not_replay"], True, result)
+        self.assertLess(aborted_in, 12, "the dead transfer was not aborted within the bound")
+        print(f"a dead upload was aborted {aborted_in:.1f}s after the route dropped", flush=True)
+        self.route.reset()
+        self.wait_for(lambda: self.health_status() == 200, "health after the route returns")
+        self.assertIs(result["partial_server_item_possible"], True, result)
+        # Ghidra Server keeps the truncated item of a cut upload (listed as version 1, creation checkout
+        # still open) until it restarts. It must be recognised and never be published over or checked out.
+        self.wait_for(lambda: self.server_lists("/Second"), "the server lists the truncated item")
+        again = self.call("a", "/server/version_control/add", {"path": "/Second", "comment": "again"})
+        self.assertFalse(again.get("success"), again)
+        self.assertEqual(again["code"], "incomplete_server_item", again)
+        self.assertIs(again["mutation_applied"], False, again)
+        status = self.call("a", "/get_program_version_control_status", path="/Second")
+        if status.get("success"):  # the project adopted the server item as the file's version 1
+            self.assertIs(status["incomplete_upload"], True, status)
+            self.assertEqual(status["code"], "incomplete_server_item", status)
+            refused = self.checkout("a", "/Second")
+            self.assertEqual(refused["code"], "incomplete_server_item", refused)
+            self.assertIs(refused["mutation_applied"], False, refused)
+        # The server drops an unfinished item when it restarts; then the publication goes through.
+        server = self.processes.pop("server")
+        server.terminate()
+        server.wait(timeout=30)
+        self.start_repository()
+        self.wait_for(lambda: self.health_status() == 200, "health after the server restart")
+        self.assertFalse(self.server_lists("/Second"))
+        retried = self.call("a", "/server/version_control/add", {"path": "/Second", "comment": "again"})
+        self.assertTrue(retried.get("success"), retried)
+        self.assertEqual(self.repository_items()["Second"]["version"], 1)
 
 
 if __name__ == "__main__":

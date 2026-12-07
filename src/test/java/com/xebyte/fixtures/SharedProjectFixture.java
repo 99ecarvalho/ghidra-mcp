@@ -124,6 +124,116 @@ public class SharedProjectFixture {
             } finally {
                 server.disconnect();
             }
+        } else if (args[1].equals("partial") || args[1].equals("inspect") || args[1].equals("discard") || args[1].equals("readcheck")) {
+            // Arguments: role, exact file path [, file id]. "partial" starts the creation of a repository item the
+            // way a publication does and walks away, as a client whose connection was cut mid-upload does:
+            // the item has no version, only the creation checkout. "inspect" and "discard" report on it and try
+            // to delete it as that user.
+            GhidraServerManager server = new GhidraServerManager(
+                "127.0.0.1", 18100, "fixture_" + args[2], passwords.get(args[2]));
+            String connection = server.connect();
+            if (!server.isConnected()) throw new IllegalStateException(connection);
+            try {
+                RepositoryAdapter repository = server.getServerAdapter().getRepository("mcp_fixture");
+                repository.connect();
+                int split = args[3].lastIndexOf('/');
+                String folder = split == 0 ? "/" : args[3].substring(0, split);
+                String name = args[3].substring(split + 1);
+                if (args[1].equals("readcheck")) {
+                    // Read every buffer of the newest version, as an opening client would.
+                    var file = repository.openDatabase(folder, name, -1, -1);
+                    try {
+                        int count = file.getIndexCount();
+                        int read = 0;
+                        try {
+                            for (int index = 0; index < count; index++) {
+                                file.get(null, index);
+                                read++;
+                            }
+                            System.out.println("READ_OK " + read + " of " + count);
+                        } catch (Exception e) {
+                            System.out.println("READ_FAILED after " + read + " of " + count + ": " + e);
+                        }
+                    } finally {
+                        file.dispose();
+                    }
+                } else if (args[1].equals("partial")) {
+                    repository.createDatabase(folder, name, 16384, "Program", args[4], null);
+                    System.out.println("PARTIAL " + name);
+                } else {
+                    StringBuilder listing = new StringBuilder();
+                    for (var other : repository.getItemList(folder)) listing.append(other.getName()).append(' ');
+                    System.out.println("LISTING " + listing);
+                    var item = repository.getItem(folder, name);
+                    System.out.println("ITEM " + (item == null ? "none" : item.getVersion() + " " + item.getFileID()));
+                    if (item != null) {
+                        for (ItemCheckoutStatus status : repository.getCheckouts(folder, name)) {
+                            System.out.println("CHECKOUT " + status.getCheckoutId() + " " + status.getUser() + " "
+                                + status.getCheckoutVersion() + " " + status.getProjectPath());
+                        }
+                    }
+                    if (args[1].equals("discard")) {
+                        try {
+                            for (ItemCheckoutStatus status : repository.getCheckouts(folder, name)) {
+                                repository.terminateCheckout(folder, name, status.getCheckoutId(), false);
+                            }
+                            StringBuilder listed = new StringBuilder();
+                            for (var other : repository.getItemList(folder)) listed.append(other.getName()).append(' ');
+                            System.out.println("LISTED_AFTER_TERMINATE " + listed);
+                            repository.deleteItem(folder, name, -1);
+                            System.out.println("DELETED");
+                        } catch (Exception e) {
+                            System.out.println("DELETE_FAILED " + e);
+                        }
+                        var after = repository.getItem(folder, name);
+                        System.out.println("AFTER " + (after == null ? "none" : after.getVersion()));
+                    }
+                }
+            } finally {
+                server.disconnect();
+            }
+        } else if (args[1].equals("copyfrom")) {
+            // Arguments: role, source project directory, source project name, source file, new name. Copies one
+            // file of an OFFLINE copy of another project into the role's project as a new private Program.
+            GhidraServerManager server = new GhidraServerManager(
+                "127.0.0.1", 18100, "fixture_" + args[2], passwords.get(args[2]));
+            String connection = server.connect();
+            if (!server.isConnected()) throw new IllegalStateException(connection);
+            try {
+                GhidraProject source = GhidraProject.openProject(args[3], args[4]);
+                GhidraProject project = GhidraProject.openProject(
+                    root.resolve("clients").resolve(args[2]).toString(), "client");
+                try {
+                    DomainFile original = source.getProjectData().getRootFolder().getFile(args[5]);
+                    DomainFile copy = original.copyTo(project.getProjectData().getRootFolder(), TaskMonitor.DUMMY);
+                    copy.setName(args[6]);
+                    System.out.println("COPIED " + args[6]);
+                } finally {
+                    project.close();
+                    source.close();
+                }
+            } finally {
+                server.disconnect();
+            }
+        } else if (args[1].equals("private")) {
+            // Arguments: role, program name, megabytes of incompressible memory. Adds a new private
+            // (never versioned) Program of that size to the role's project; run it while that
+            // project is not open elsewhere.
+            GhidraServerManager server = new GhidraServerManager(
+                "127.0.0.1", 18100, "fixture_" + args[2], passwords.get(args[2]));
+            String connection = server.connect();
+            if (!server.isConnected()) throw new IllegalStateException(connection);
+            try {
+                GhidraProject project = GhidraProject.openProject(
+                    root.resolve("clients").resolve(args[2]).toString(), "client");
+                try {
+                    addProgram(project, args[3], Integer.parseInt(args[4]), false);
+                } finally {
+                    project.close();
+                }
+            } finally {
+                server.disconnect();
+            }
         } else {
             throw new IllegalArgumentException("Unknown fixture operation");
         }
@@ -131,6 +241,11 @@ public class SharedProjectFixture {
     }
 
     private static void addProgram(GhidraProject project, String name) throws Exception {
+        addProgram(project, name, 0, true);
+    }
+
+    private static void addProgram(GhidraProject project, String name, int randomMegabytes,
+            boolean publish) throws Exception {
         boolean contract = name.equals("Contract");
         Language language = DefaultLanguageService.getLanguageService().getLanguage(
             new LanguageID(contract ? "x86:LE:32:default" : "x86:LE:64:default"));
@@ -167,6 +282,14 @@ public class SharedProjectFixture {
                 if (!new DisassembleCommand(entry, null, true).applyTo(program)) {
                     throw new IllegalStateException("Could not disassemble synthetic return");
                 }
+                if (randomMegabytes > 0) {
+                    // Incompressible content: the database grows with it, and so does an upload.
+                    byte[] bytes = new byte[randomMegabytes * 1024 * 1024];
+                    new java.util.Random(1135).nextBytes(bytes);
+                    program.getMemory().createInitializedBlock("noise",
+                        program.getAddressFactory().getDefaultAddressSpace().getAddress(0x10000000L),
+                        new ByteArrayInputStream(bytes), bytes.length, TaskMonitor.DUMMY, false);
+                }
                 program.getFunctionManager().createFunction(
                     "GetInitialValue", entry, new AddressSet(entry, entry.add(15)), SourceType.USER_DEFINED);
             } finally {
@@ -176,6 +299,8 @@ public class SharedProjectFixture {
         } finally {
             program.release(consumer);
         }
-        file.addToVersionControl("Synthetic collaboration fixture", false, TaskMonitor.DUMMY);
+        if (publish) {
+            file.addToVersionControl("Synthetic collaboration fixture", false, TaskMonitor.DUMMY);
+        }
     }
 }

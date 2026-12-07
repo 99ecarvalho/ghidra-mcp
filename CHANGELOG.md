@@ -65,6 +65,27 @@ Complete version history for the Ghidra MCP Server project.
   read the version-control status before retrying. Nothing is retried
   automatically; a call made while an aborted one still unwinds is refused with
   `repository_operation_pending`. TCP connects are bounded as well.
+- The repository stall watchdog now also covers what the first version left open.
+  The repository health probe runs each sample under a 10 s watch (the read stall
+  if lower): a silent route no longer leaves its worker blocked on a dead
+  connection, so `/health` recovers when the route returns, without restarting
+  the MCP. Reads of an already open versioned Program, which fetch database pages
+  from the server on the request thread, end after the read stall (20 s) with HTTP
+  503 `code: "repository_unreachable"`, `read_only: true`; only the sockets that
+  thread waits on are closed (never the event long-poll), the Program is not
+  reopened or changed, and the same read works when the route is back.
+- Bytes that move on a repository socket now count as progress for the stall
+  watchdog. The SDK reports none while a file is uploaded or downloaded, so a slow
+  but live link (a 5 MiB publication through 600 KiB/s with a 3 s bound) was aborted.
+  Repository connections use a 512 KiB send buffer so that a blocked write reports
+  progress every 100-250 KiB instead of once per several MiB.
+- A publication cut off mid-upload (route dead) leaves a truncated item on Ghidra
+  Server: listed as version 1 with an open creation checkout (version 0), kept until
+  the server restarts, and adopted by the local project. The abort result carries
+  `partial_server_item_possible`; `get_program_version_control_status` reports
+  `incomplete_upload` with `code: "incomplete_server_item"`; publish and checkout refuse
+  that code (`mutation_applied: false`) instead of replacing or checking out truncated
+  content. Ask the repository administrator to restart the server, then publish again.
 - A server checkout of the authenticated user from this project that the local
   project does not record (an interrupted checkout whose reply never arrived, or a
   lost local record) is reported by `get_program_version_control_status` and

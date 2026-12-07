@@ -76,9 +76,9 @@ public class HeadlessProgramProvider implements ProgramProvider {
     private volatile Program currentProgram;
     private final TaskMonitor monitor;
     private volatile Project project;
-    private final RepositoryHealthProbe repositoryProbe = new RepositoryHealthProbe();
-    private final RepositoryOperationGuard repositoryGuard =
-        RepositoryOperationGuard.fromEnvironment(TrackingSSLSocketFactory::abortAll);
+    private final RepositoryOperationGuard repositoryGuard = RepositoryOperationGuard.fromEnvironment(
+        TrackingSSLSocketFactory::abortAll, RepositoryOperationGuard.SocketActivity.TRACKED);
+    private final RepositoryHealthProbe repositoryProbe = new RepositoryHealthProbe(repositoryGuard);
     private GhidraProject ghidraProject;  // For headless project management
     // Modification numbers are meaningful only for the same live DomainObject instance.
     private final Map<Program, WriteCheckpointStore.Entry> checkpointedPrograms = new WeakHashMap<>();
@@ -832,8 +832,17 @@ public class HeadlessProgramProvider implements ProgramProvider {
      */
     public Map<String, Object> addProgramToVersionControl(String path, String repoName,
             String comment, boolean keepCheckedOut) {
-        return guardedRepositoryOperation("Publish", RepositoryOperationGuard.Kind.MUTATION,
-            () -> addProgramToVersionControlLocked(path, repoName, comment, keepCheckedOut));
+        return repositoryGuard.run("Publish", RepositoryOperationGuard.Kind.MUTATION,
+            () -> addProgramToVersionControlLocked(path, repoName, comment, keepCheckedOut), failure -> {
+                if (!RepositoryOperationGuard.UNREACHABLE.equals(failure.get("code"))) return failure;
+                // The upload was cut mid-transfer: the SDK could not delete the new item either.
+                Map<String, Object> out = new LinkedHashMap<>(failure);
+                out.put("partial_server_item_possible", true);
+                out.put("hint", failure.get("hint") + " A cut upload leaves a truncated item on the server, listed "
+                    + "as version 1 with an open creation checkout (version 0); publishing the same path is refused "
+                    + "with incomplete_server_item until the server is restarted.");
+                return out;
+            });
     }
 
     private synchronized Map<String, Object> addProgramToVersionControlLocked(String path,
@@ -854,8 +863,18 @@ public class HeadlessProgramProvider implements ProgramProvider {
             }
             file = resolveProjectProgram(path, false, out);
             requireWritableVersionControlFile(file);
-            if (file.isVersioned() || file.isHijacked() ||
-                    repository.getItem(file.getParent().getPathname(), file.getName()) != null) {
+            RepositoryItem existing = file.isVersioned() ? null
+                : repository.getItem(file.getParent().getPathname(), file.getName());
+            // The project may already have adopted the truncated server item as the file's version 1.
+            if (file.isVersioned() && hasIncompleteUpload(file.getCheckouts())
+                    || existing != null && isInterruptedPublication(repository, file, existing)) {
+                out.put("partial_server_item", true);
+                throw refusal(out, "incomplete_server_item", "The server still holds the unfinished upload of this "
+                    + "file from an earlier publication that was cut off, and nothing was replaced. The server "
+                    + "drops the unfinished item when it restarts; ask the repository administrator, then publish "
+                    + "again.");
+            }
+            if (file.isVersioned() || file.isHijacked() || existing != null) {
                 throw new IOException("A repository item already exists at this path; it was not replaced.");
             }
             if (!file.canAddToRepository()) {
@@ -1190,6 +1209,24 @@ public class HeadlessProgramProvider implements ProgramProvider {
         return out;
     }
 
+    /**
+     * Whether the server item at the path is the unfinished upload of this very local file: same file id and
+     * only the creation checkout (version 0) of this user. A publication that is cut mid-transfer leaves it
+     * behind, because the SDK's compensation (delete of the new item) needs the connection that was lost.
+     */
+    private static boolean isInterruptedPublication(RepositoryAdapter repository, DomainFile file,
+            RepositoryItem item) throws IOException {
+        String id = file.getFileID();
+        if (id == null || !id.equals(item.getFileID())) return false;
+        ItemCheckoutStatus[] checkouts = repository.getCheckouts(file.getParent().getPathname(), file.getName());
+        if (checkouts == null || checkouts.length == 0) return false;
+        String user = repository.getUser().getName();
+        for (ItemCheckoutStatus checkout : checkouts) {
+            if (checkout.getCheckoutVersion() != 0 || !user.equals(checkout.getUser())) return false;
+        }
+        return true;
+    }
+
     private static IOException refusal(Map<String, Object> out, String code, String message) {
         out.put("code", code);
         out.put("mutation_applied", false);
@@ -1253,6 +1290,9 @@ public class HeadlessProgramProvider implements ProgramProvider {
     }
 
     private void requireNoOrphanedCheckout(DomainFile file, Map<String, Object> out) throws IOException {
+        if (hasIncompleteUpload(file.getCheckouts())) {
+            throw refusal(out, "incomplete_server_item", INCOMPLETE_UPLOAD_HINT);
+        }
         List<ItemCheckoutStatus> orphans = orphanedCheckouts(file, file.getCheckouts());
         if (orphans.isEmpty()) return;
         describeOrphanedCheckouts(orphans, out);
@@ -1600,7 +1640,34 @@ public class HeadlessProgramProvider implements ProgramProvider {
         out.put("checkout_owner", local == null ? null : local.getUser());
         out.put("checkouts", owners);
         describeOrphanedCheckouts(orphanedCheckouts(file, checkouts), out);
+        describeIncompleteUpload(checkouts, out);
     }
+
+    /**
+     * A checkout at version 0 is the creation of the item: it ends when the uploading client finishes.
+     * One that never ends means the upload was cut, and the server lists the truncated item as version 1.
+     */
+    private static boolean hasIncompleteUpload(ItemCheckoutStatus[] checkouts) {
+        if (checkouts == null) return false;
+        for (ItemCheckoutStatus checkout : checkouts) {
+            if (checkout.getCheckoutVersion() == 0) return true;
+        }
+        return false;
+    }
+
+    private static void describeIncompleteUpload(ItemCheckoutStatus[] checkouts, Map<String, Object> out) {
+        boolean incomplete = hasIncompleteUpload(checkouts);
+        out.put("incomplete_upload", incomplete);
+        if (incomplete) {
+            out.putIfAbsent("code", "incomplete_server_item");
+            out.putIfAbsent("hint", INCOMPLETE_UPLOAD_HINT);
+        }
+    }
+
+    private static final String INCOMPLETE_UPLOAD_HINT = "The server lists this file, but its creation checkout "
+        + "(version 0) was never ended: the upload that created it was cut off, so its content is truncated. Do "
+        + "not check it out or read it. The server drops the unfinished item when it restarts; ask the "
+        + "repository administrator, then publish the file again.";
 
     /**
      * Set the Ghidra project for loading programs.
