@@ -39,7 +39,10 @@ import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.StampedLock;
 
 /**
@@ -91,6 +94,8 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     // Program can be reopened without any other request using it, and how long a request waits for a
     // Program that is being reopened.
     private static final long STALE_RECOVERY_WAIT_SECONDS = 10;
+    // The reopening in progress per stale Program (by identity), so that concurrent reads share one.
+    private final Map<Program, CompletableFuture<Response>> staleRecoveries = new java.util.IdentityHashMap<>();
 
     // Ghidra server connection manager
     private GhidraServerManager serverManager;
@@ -464,6 +469,8 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                     boolean replayable = admittedWrite.get() == null
                         && !"true".equalsIgnoreCase(query.get("dry_run"));
                     String target = scanner.requestedProgram(ep.path(), query, body);
+                    // The Program this read uses: a stale one is reopened by identity, once, whoever finds it.
+                    Program used = replayable ? programProvider.getProgram(target) : null;
                     // A read of an open versioned Program fetches pages from the server on this thread.
                     // A silent route must end in a structured error, not hold the request (and the
                     // Program's lifetime lock) for ever. Leased writes work on the local checkout.
@@ -473,14 +480,14 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                             // The repository session was replaced since the Program was opened: its
                             // remote pages are gone, so reopen it first instead of failing the read.
                             if (replayable && scanner.findParam(ep.path(), "program") != null
-                                    && programProvider.hasStaleSnapshot(target)) {
-                                response = recoverStaleRead(target, false);
+                                    && programProvider.hasStaleSnapshot(used)) {
+                                response = recoverStaleRead(used, false);
                             }
                             if (response == null) {
                                 response = ep.handler().handle(query, body);
                                 if (replayable && isStaleSignal(response)
                                         && (watch == null || watch.abortResult() == null)) {
-                                    response = recoverStaleRead(target, true);
+                                    response = recoverStaleRead(used, true);
                                     if (response == null) response = ep.handler().handle(query, body);
                                 }
                             }
@@ -1018,53 +1025,110 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     }
 
     /**
-     * Reopens the Program a read selected when its repository handle is dead. Never closes a DomainObject
-     * another request is using: this request gives up its share of the lifetime lock, waits for the
-     * others to finish, and takes it back as a reader once the Program is replaced.
+     * Reopens the Program a read selected when its repository handle is dead, without ever closing a
+     * DomainObject another request is using and without holding the lifetime lock while the Ghidra Server
+     * is asked: a silent route delays this read, never the others. The request lets go of its share of the
+     * lock (it uses no Program meanwhile), one request per stale Program does the repository work
+     * ({@link HeadlessProgramProvider#prepareStaleRecovery}), and only the swap runs under the exclusive
+     * lock, once the other requests in flight have finished. Requests that find the same Program stale
+     * wait for that one result instead of reopening it again. Every request has its share again on return.
      *
+     * @param stale the Program the read used
      * @return null when the read may run (again); otherwise the structured refusal to answer with
      */
-    private Response recoverStaleRead(String target, boolean confirmedStale) {
-        long exclusive = takeProgramLifetimeExclusively();
-        if (exclusive == 0) {
-            return new Response.ReadFailure("The repository handle of this Program is stale and other "
-                + "requests are still using it, so it was not reopened.", true, JsonHelper.mapOf(
-                "recoverable", true, "reason", "requests_in_flight",
-                "recovery", "Repeat the read when the other requests have finished; nothing was changed."));
+    private Response recoverStaleRead(Program stale, boolean confirmedStale) {
+        if (stale == null) return null;
+        CompletableFuture<Response> mine = new CompletableFuture<>();
+        CompletableFuture<Response> running;
+        synchronized (staleRecoveries) {
+            running = staleRecoveries.putIfAbsent(stale, mine);
         }
-        try {
-            HeadlessProgramProvider.StaleRecovery recovery =
-                programProvider.recoverStaleProgram(target, confirmedStale);
-            return recovery.refusal() == null ? null
-                : new Response.ReadFailure(recovery.refusal(), true, recovery.detail());
-        } finally {
-            requestStamp.set(programLifetime.tryConvertToReadLock(exclusive));
-        }
-    }
-
-    /** @return the write stamp now held by this request, or 0 when it could not be had (no lock is held then) */
-    private long takeProgramLifetimeExclusively() {
+        boolean owner = running == null;
         long held = requestStamp.get();
-        long exclusive = programLifetime.tryConvertToWriteLock(held);
-        if (exclusive != 0) {
-            requestStamp.set(exclusive);
-            return exclusive;
-        }
-        // Another request holds the lock. Two stale reads that each insisted on keeping their share
-        // would wait for one another for ever, so let go and queue for the exclusive lock.
         programLifetime.unlockRead(held);
         requestStamp.set(0L);
+        Response outcome = new Response.ReadFailure("The stale Program was not reopened.", true, JsonHelper.mapOf(
+            "recoverable", true, "reason", "recovery_failed",
+            "recovery", "Repeat the read; nothing was changed."));
+        try {
+            if (!owner) {
+                outcome = awaitStaleRecovery(running);
+            } else {
+                outcome = reopenStaleProgram(stale, confirmedStale);
+            }
+        } finally {
+            if (owner) {
+                synchronized (staleRecoveries) {
+                    staleRecoveries.remove(stale, mine);
+                }
+                mine.complete(outcome);
+            }
+            // Held again when the owner swapped; otherwise queue for it as any request does.
+            if (requestStamp.get() == 0L) retakeLifetimeShare();
+        }
+        if (requestStamp.get() == 0L) {
+            return new Response.ReadFailure("A clean read-only Program is being reopened.", true, JsonHelper.mapOf(
+                "recoverable", true, "reason", "requests_in_flight",
+                "recovery", "Repeat the read in a moment; nothing was changed."));
+        }
+        return outcome;
+    }
+
+    /** The repository part without any lock, then the swap under the exclusive one. */
+    private Response reopenStaleProgram(Program stale, boolean confirmedStale) {
+        HeadlessProgramProvider.StalePreparation prepared =
+            programProvider.prepareStaleRecovery(stale, confirmedStale);
+        if (prepared.fresh() == null) return asResponse(prepared.outcome());
+        long exclusive = 0;
         try {
             exclusive = programLifetime.tryWriteLock(STALE_RECOVERY_WAIT_SECONDS, TimeUnit.SECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         }
         if (exclusive == 0) {
-            requestStamp.set(programLifetime.tryReadLock());
-            return 0;
+            programProvider.abandonStalePreparation(prepared);
+            return new Response.ReadFailure("The repository handle of this Program is stale and other "
+                + "requests are still using it, so it was not reopened.", true, JsonHelper.mapOf(
+                "recoverable", true, "reason", "requests_in_flight",
+                "recovery", "Repeat the read when the other requests have finished; nothing was changed."));
         }
-        requestStamp.set(exclusive);
-        return exclusive;
+        try {
+            return asResponse(programProvider.swapStaleProgram(prepared));
+        } finally {
+            requestStamp.set(programLifetime.tryConvertToReadLock(exclusive));
+        }
+    }
+
+    /** What the owner of a reopening answered, or a retry when it is taking longer than any bound allows. */
+    private Response awaitStaleRecovery(CompletableFuture<Response> running) {
+        long limitMillis = 2 * programProvider.repositoryGuard().readStallMillis()
+            + 2000 * STALE_RECOVERY_WAIT_SECONDS;
+        try {
+            return running.get(limitMillis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException failed) {
+            // Falls through to the retry below.
+        }
+        return new Response.ReadFailure("The Program is still being reopened by another request.", true,
+            JsonHelper.mapOf("recoverable", true, "reason", "recovery_in_progress",
+                "recovery", "Repeat the read in a moment; nothing was changed."));
+    }
+
+    private static Response asResponse(HeadlessProgramProvider.StaleRecovery recovery) {
+        return recovery.refusal() == null ? null
+            : new Response.ReadFailure(recovery.refusal(), true, recovery.detail());
+    }
+
+    /** Takes a share of the lifetime lock again; the request has none when it cannot (the stamp stays 0). */
+    private void retakeLifetimeShare() {
+        long stamp = 0;
+        try {
+            stamp = programLifetime.tryReadLock(STALE_RECOVERY_WAIT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        requestStamp.set(stamp);
     }
 
     private void handleAdmittedRequest(String path, HttpExchange exchange,

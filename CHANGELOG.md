@@ -141,6 +141,16 @@ Complete version history for the Ghidra MCP Server project.
   `stale_program_recoveries`, and is `unavailable` as soon as the SDK drops the session,
   not only when the last sample expires. After a server restart the MCP rebuilds the
   repository connection itself once the server answers; no MCP restart is needed.
+- Reopening a Program whose repository handle is dead no longer stops the other requests
+  while the Ghidra Server is asked. The calls to the server (connect, refresh, file lookup,
+  open of the fresh snapshot) run without the exclusive Program-lifetime lock and without
+  the provider monitor; that lock is taken only to check again that the stale Program is
+  still the open instance, unchanged, idle and eligible, and to swap it. Before, with the
+  route closed or silent (an expired grant), every request waited up to 10 s and then got
+  HTTP 503 "A clean read-only Program is being reopened", including local reads of a
+  checked-out Program that need no server. The stale read itself still ends in a structured
+  `repository_unreachable` answer; concurrent reads of the same stale Program share one
+  reopening.
 - Published read-only Programs with no unsaved change and no checkout are no longer
   reported as transient pending work, so they need no `recover=true` lease and are not
   snapshotted by the checkpoint before a lifecycle call; neither step needs the repository
