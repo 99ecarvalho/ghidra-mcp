@@ -681,7 +681,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `open_project` - Open an existing Ghidra project (.gpr file or directory)
 - `renew_write_batch` - Adjust the inactivity allowance for 1..300 seconds from real protected progress
 - `restore_project` - Restore a Ghidra .gar archive into a fresh on-disk project at `parent_dir/project_name`
-- `server_status` - Check headless server connection status
+- `server_status` - Check whether this server is connected to the Ghidra Server
 - `server_version_control_add` - Publish a new private Program to the active shared project under a write batch, without retaining a checkout
 - `update_program` - Refresh an exact program path to the latest server version in the current server-bound project, reloading clean open readers; refuses checkouts and dirty local work
 
@@ -1449,7 +1449,7 @@ checkpoints. Keep private journals and recovery artifacts out of Git.
 | `/get_metadata` | GET | Get program metadata |
 | `/create_project` | POST | Create a Ghidra project |
 | `/list_analyzers` | GET | List available analyzers |
-| `/server/status` | GET | Check Ghidra Server connection |
+| `/server/status` | GET | Repository session of the open shared project (`connected`, `source`) and the optional management connection |
 | `/begin_write_batch` | POST | Acquire an expiring local write lease; acknowledge recovery when required |
 | `/renew_write_batch` | POST | Adjust inactivity allowance from real progress; idle renewals do not extend ownership |
 | `/end_write_batch` | POST | Release the lease without altering native checkouts |

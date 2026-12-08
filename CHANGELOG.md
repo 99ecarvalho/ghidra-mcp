@@ -8,6 +8,15 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Changed
 
+- Headless `/server/status` (`server_status`) `connected` is now the repository
+  session of the open shared project, the same state as `/health`
+  `repository_session`, instead of the optional `/server/connect` management
+  connection (which always read false in the shared-project setup). The response
+  adds `source` (`project_repository` or `management`) and `repository_session`,
+  and moves the management connection (`host`, `port`, `user`,
+  `credentials_configured`, `server_connected`, `last_error`) under
+  `management_connection`. Without an open shared project `connected` still
+  reflects the management connection.
 - **Breaking headless API safety change:** mutations now require a per-call
   write-batch token, including legacy GET save/switch/open operations. Read-only
   calls remain available. `begin_write_batch`, `renew_write_batch`,
