@@ -1298,6 +1298,22 @@ Program, which fetch pages from the server, are bounded too: after 20 s without 
 request ends with HTTP 503 `repository_unreachable` (`read_only: true`) and only that
 thread's sockets are closed; repeat the read when the route is back. The repository health
 probe aborts a silent sample after 10 s, so `/health` recovers without an MCP restart.
+**A dead repository handle is rebuilt, not reported.** Ghidra Server disposes a client's
+repository handle (and every remote buffer of the Programs read through it) when the client
+has not come back for its events between two 30 s checks, and a server restart invalidates all
+of them. The MCP follows the repository session: a Program that holds nothing but a published
+revision (no change, no checkout) is reopened at the same revision by the next read of it,
+whatever the route, and the read answers once with its normal result. A Program with unsaved
+changes, an owned checkout, pending local work or a running operation is never reopened silently;
+the read answers HTTP 503 `code: "stale_program_handle"` with `recoverable: false`, `reason`
+(`unsaved_changes`, `owned_checkout`, `pending_local_work`, `program_busy`, `file_replaced`,
+`repository_unreachable`, `reopen_failed`) and the `recovery` step. `/health` shows the state:
+`repository_session` (`connected` or `lost`), `repository_session_losses`, `stale_program_handles`
+with `stale_programs` (path, version) and `stale_program_recoveries`; `status` is `unavailable`
+whenever the session is lost. The MCP reconnects by itself once the server answers; it needs no
+restart. Published read-only Programs that are clean are not pending work: they need neither a
+`recover=true` lease nor the repository to be closed or left open.
+
 A publication cut off mid-upload leaves a truncated item on Ghidra Server (listed as version 1,
 creation checkout still open) until the server restarts: the result carries
 `partial_server_item_possible`, `get_program_version_control_status` reports `incomplete_upload`

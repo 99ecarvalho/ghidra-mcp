@@ -79,6 +79,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
     private final RepositoryOperationGuard repositoryGuard = RepositoryOperationGuard.fromEnvironment(
         TrackingSSLSocketFactory::abortAll, RepositoryOperationGuard.SocketActivity.TRACKED);
     private final RepositoryHealthProbe repositoryProbe = new RepositoryHealthProbe(repositoryGuard);
+    private final RepositorySessionTracker sessions = new RepositorySessionTracker();
     private GhidraProject ghidraProject;  // For headless project management
     // Modification numbers are meaningful only for the same live DomainObject instance.
     private final Map<Program, WriteCheckpointStore.Entry> checkpointedPrograms = new WeakHashMap<>();
@@ -560,7 +561,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
             // remote buffer opened. Pin it so a read retry cannot change revisions.
             int version = file.getVersion();
             if (version <= 0) throw new IOException("Cannot determine the published Program revision.");
-            return (Program) file.getReadOnlyDomainObject(this, version, repositoryGuard.monitor());
+            return openPublishedSnapshot(file, version);
         }
         // Both okToUpgrade=true (OpenMode.UPGRADE, which also re-runs the property fixes) and
         // okToRecover=true mark the Program as changed on open, even though the database is
@@ -579,38 +580,97 @@ public class HeadlessProgramProvider implements ProgramProvider {
         }
     }
 
-    /** Called only with exclusive HTTP request admission, after a typed RMI read failure. */
-    synchronized void recoverReadProgram(String name) throws Exception {
-        Program stale = resolveProgram(name);
-        DomainFile opened = stale == null ? null : stale.getDomainFile();
-        if (opened == null || !opened.isReadOnly() || opened.getVersion() <= 0 || project == null) {
-            throw new IOException("Only a pinned read-only Program can be reopened automatically.");
-        }
+    private Program openPublishedSnapshot(DomainFile file, int version) throws Exception {
+        // The session is read before the open: a handle replaced meanwhile marks the snapshot stale.
+        long session = sessions.current();
+        Program snapshot = (Program) file.getReadOnlyDomainObject(this, version, repositoryGuard.monitor());
+        if (snapshot != null) sessions.opened(snapshot, session);
+        return snapshot;
+    }
+
+    /**
+     * An open Program that is nothing but a published revision read page by page from the server: it
+     * holds no local copy, no checkout and no change, so it can be dropped and read again at any time.
+     */
+    static boolean isPublishedSnapshot(DomainFile file) {
+        return file != null && !file.exists() && file.isReadOnly() && file.getVersion() > 0
+            && file.getFileID() != null && file.getProjectLocator() != null
+            && !file.getProjectLocator().isTransient();
+    }
+
+    /** What an attempt to reopen a Program with a dead repository handle did. */
+    record StaleRecovery(boolean reopened, String refusal, Map<String, Object> detail) {
+        static final StaleRecovery NOTHING = new StaleRecovery(false, null, Map.of());
+    }
+
+    /** Whether a read of this Program (null: the current one) is known to hit a dead repository handle. */
+    boolean hasStaleSnapshot(String name) {
+        Program program = getProgram(name);
+        return program != null && sessions.isStale(program);
+    }
+
+    /**
+     * Reopens a published snapshot whose repository handle is dead, at the same revision, or refuses with
+     * the reason and the step that resolves it. Only called with exclusive HTTP request admission. A
+     * Program with unsaved changes, an owned checkout or pending local work is never touched.
+     *
+     * @param confirmedStale a read of this Program already failed with a dead remote object
+     */
+    synchronized StaleRecovery recoverStaleProgram(String name, boolean confirmedStale) {
+        Program stale = getProgram(name);
+        if (stale == null || !(confirmedStale || sessions.isStale(stale))) return StaleRecovery.NOTHING;
+        DomainFile opened = stale.getDomainFile();
+        // Only a published snapshot has remote buffers; a failure elsewhere is not a stale handle.
+        if (project == null || !isPublishedSnapshot(opened)) return StaleRecovery.NOTHING;
         ProjectData data = project.getProjectData();
         RepositoryAdapter repository = data.getRepository();
         if (repository == null || !data.getProjectLocator().equals(opened.getProjectLocator())) {
-            throw new IOException("The failed Program is not in the active shared project.");
+            return staleRefusal(stale, "not_in_shared_project",
+                "The Program does not belong to the active shared project.",
+                "Close it with /close_program and open it again from the active project.");
         }
-        requireIdleVersionControlProgram(stale);
-        if (stale.isChanged()) {
-            throw new IOException("Unsaved Program changes prevent automatic recovery.");
+        StaleRecovery unsaved = unsavedRefusal(stale, opened);
+        if (unsaved != null) return unsaved;
+        try {
+            requireIdleVersionControlProgram(stale);
+        } catch (IOException busy) {
+            return staleRefusal(stale, "program_busy", busy.getMessage(),
+                "Wait for the running operation to finish, then repeat the read.");
         }
-        // The repository can recover independently of already-open DB buffers.
-        // Reopen only the exact file ID and original published revision.
-        repository.connect();
-        DomainFile file = resolveVersionControlFile(opened.getPathname(), false, new LinkedHashMap<>());
-        String identity = opened.getFileID();
-        if (identity == null || !identity.equals(file.getFileID()) || file.isCheckedOut()
-                || file.isChanged() || file.isBusy() || file.canRecover()) {
-            throw new IOException("A changed file identity, checkout, or pending local work prevents recovery.");
+        Program fresh;
+        try {
+            // The repository can recover independently of already-open DB buffers.
+            repository.connect();
+            // The project's folder view is rebuilt from the server after a new session: do not read it halfway.
+            data.refresh(true);
+            DomainFile file = resolveVersionControlFile(opened.getPathname(), false, new LinkedHashMap<>());
+            StaleRecovery blocked = serverFileRefusal(stale, opened, file);
+            if (blocked != null) return blocked;
+            // Reopen only the exact file ID and original published revision.
+            fresh = openPublishedSnapshot(file, opened.getVersion());
+        } catch (Exception failure) {
+            Msg.warn(this, "Could not reopen stale read-only Program " + opened.getPathname(), failure);
+            String what = failure.getClass().getSimpleName() + ": " + failure.getMessage();
+            if (isConnectivityFailure(failure)) {
+                return staleRefusal(stale, "repository_unreachable", "The repository did not answer (" + what + ").",
+                    "Restore the connection to the Ghidra Server, then repeat the read; the Program and any "
+                        + "local work are untouched.");
+            }
+            return staleRefusal(stale, "reopen_failed", "The published revision did not reopen (" + what + ").",
+                "Check the file with /get_program_version_control_status; if it is gone or replaced, "
+                    + "close the Program with /close_program.");
         }
-        Program fresh = (Program) file.getReadOnlyDomainObject(this, opened.getVersion(), repositoryGuard.monitor());
-        if (fresh == null || fresh == stale) throw new IOException("The original published revision did not reopen.");
+        if (fresh == null || fresh == stale) {
+            return staleRefusal(stale, "reopen_failed", "The original published revision did not reopen.",
+                "Close it with /close_program and open it again with /load_program_from_project.");
+        }
         boolean installed = false;
         try {
             requireIdleVersionControlProgram(stale);
             if (stale.isChanged()) {
-                throw new IOException("Program changed while recovering; local work was preserved.");
+                return staleRefusal(stale, "unsaved_changes",
+                    "The Program changed while it was being reopened; local work was preserved.",
+                    "Keep it with /checkpoint_write_batch, then /close_program and /load_program_from_project.");
             }
             String programName = stale.getName();
             try {
@@ -622,11 +682,91 @@ public class HeadlessProgramProvider implements ProgramProvider {
             openPrograms.put(programName, fresh);
             if (currentProgram == stale) currentProgram = fresh;
             installed = true;
+            sessions.recovered();
             Msg.info(this, "Reopened " + opened.getPathname() + " at published revision " + opened.getVersion()
                 + " after its remote buffer became invalid.");
+            return new StaleRecovery(true, null, Map.of());
+        } catch (IOException busy) {
+            return staleRefusal(stale, "program_busy", busy.getMessage(),
+                "Wait for the running operation to finish, then repeat the read.");
         } finally {
             if (!installed) fresh.release(this);
         }
+    }
+
+    /** Unsaved changes are the Program's only copy of that work: it is never reopened over them. */
+    static StaleRecovery unsavedRefusal(Program stale, DomainFile opened) {
+        if (!stale.isChanged() && !opened.isChanged()) return null;
+        return staleRefusal(stale, "unsaved_changes", "The Program has unsaved changes.",
+            "Keep them with /checkpoint_write_batch, then /close_program and /load_program_from_project; "
+                + "nothing was discarded.");
+    }
+
+    /** An owned checkout, pending local work or another file under the path: reopening is not the same read. */
+    static StaleRecovery serverFileRefusal(Program stale, DomainFile opened, DomainFile current) {
+        if (current.isCheckedOut()) {
+            return staleRefusal(stale, "owned_checkout", "This project owns a checkout of the file.",
+                "Publish it with /server/version_control/checkin or drop it with /server/version_control/"
+                    + "undo_checkout, then /close_program and /load_program_from_project.");
+        }
+        if (current.isChanged() || current.isBusy() || current.canRecover()) {
+            return staleRefusal(stale, "pending_local_work", "The file has pending local work.",
+                "Inspect it with /get_write_batch_status and /get_program_version_control_status; "
+                    + "nothing was discarded.");
+        }
+        if (!opened.getFileID().equals(current.getFileID())) {
+            return staleRefusal(stale, "file_replaced", "The project path now names a different file.",
+                "Close it with /close_program and open it again with /load_program_from_project.");
+        }
+        return null;
+    }
+
+    private static boolean isConnectivityFailure(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.rmi.RemoteException || cause instanceof java.net.SocketException
+                    || cause instanceof java.net.SocketTimeoutException
+                    || cause instanceof java.net.UnknownHostException || cause instanceof java.io.EOFException
+                    || cause instanceof ghidra.framework.client.NotConnectedException) {
+                return true;
+            }
+        }
+        return failure.getMessage() != null && failure.getMessage().contains("repository is not connected");
+    }
+
+    static StaleRecovery staleRefusal(Program stale, String reason, String error, String step) {
+        DomainFile file = stale.getDomainFile();
+        Map<String, Object> detail = new LinkedHashMap<>();
+        detail.put("recoverable", false);
+        detail.put("reason", reason);
+        detail.put("program", stale.getName());
+        detail.put("path", file == null ? stale.getName() : file.getPathname());
+        detail.put("recovery", step);
+        return new StaleRecovery(false, "The repository handle of this Program is stale and it was not "
+            + "reopened: " + error, detail);
+    }
+
+    /** Session counters and the published snapshots whose repository handle was replaced, for /health. */
+    Map<String, Object> repositorySessionReport() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        RepositoryHealth health = repositoryHealth();
+        out.put("repository_session", health == RepositoryHealth.NOT_APPLICABLE ? "not_applicable"
+            : health == RepositoryHealth.CONNECTED ? "connected" : "lost");
+        out.put("repository_session_losses", sessions.sessionLosses());
+        List<Map<String, Object>> stale = new ArrayList<>();
+        for (Program program : openPrograms.values()) {
+            if (!sessions.isStale(program)) continue;
+            DomainFile file = program.getDomainFile();
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("program", program.getName());
+            item.put("path", file == null ? program.getName() : file.getPathname());
+            item.put("version", file == null ? null : file.getVersion());
+            item.put("reason", "repository_session_replaced");
+            stale.add(item);
+        }
+        out.put("stale_program_handles", stale.size());
+        out.put("stale_programs", stale);
+        out.put("stale_program_recoveries", sessions.staleRecoveries());
+        return out;
     }
 
     /** Walk the project tree collecting *Program* paths, capped at maxResults. */
@@ -707,9 +847,11 @@ public class HeadlessProgramProvider implements ProgramProvider {
         Project current = project;
         if (current == null) return RepositoryHealth.NOT_APPLICABLE;
         try {
-            RepositoryHealth health = current.getProjectData().getRepository() == null
+            RepositoryAdapter repository = current.getProjectData().getRepository();
+            // A sample is fresh for a few seconds; a session the SDK already dropped is lost right away.
+            RepositoryHealth health = repository == null
                 ? RepositoryHealth.NOT_APPLICABLE
-                : repositoryProbe.reachable(current) ? RepositoryHealth.CONNECTED
+                : repository.isConnected() && repositoryProbe.reachable(current) ? RepositoryHealth.CONNECTED
                 : RepositoryHealth.UNAVAILABLE;
             return current == project ? health : RepositoryHealth.UNAVAILABLE;
         } catch (IllegalStateException unavailable) {
@@ -1689,6 +1831,13 @@ public class HeadlessProgramProvider implements ProgramProvider {
             Msg.warn(this, "Convention config: " + warning);
         }
         this.project = project;
+        RepositoryAdapter repository = null;
+        try {
+            repository = project == null ? null : project.getProjectData().getRepository();
+        } catch (IllegalStateException unavailable) {
+            // A project being closed has no repository to follow.
+        }
+        sessions.attach(repository);
     }
 
     /**
@@ -2419,7 +2568,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
                 WriteCheckpointStore.Entry entry = null;
                 try {
                     DomainFile file = program.getDomainFile();
-                    boolean transientProgram = !isPersistedWriteBatchProgram(file);
+                    boolean transientProgram = isTransientWork(file);
                     boolean dirty = program.isChanged() || (file != null && file.isChanged());
                     WriteCheckpointStore.Entry unrecorded = unrecordedCheckpoints.get(program);
                     // Analysis may be admitted before its first change. A clean-but-active
@@ -2712,7 +2861,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
         // Include all open programs, including imported, not-yet-persisted objects.
         for (Program program : openPrograms.values()) {
             DomainFile file = program.getDomainFile();
-            boolean transientProgram = !isPersistedWriteBatchProgram(file);
+            boolean transientProgram = isTransientWork(file);
             boolean dirty = program.isChanged() || (file != null && file.isChanged());
             boolean checkedOut = file != null && file.isCheckedOut();
             boolean recovery = file != null && file.canRecover();
@@ -2722,6 +2871,15 @@ public class HeadlessProgramProvider implements ProgramProvider {
             }
         }
         return new ArrayList<>(pending.values());
+    }
+
+    /**
+     * An open object that exists only in memory. A published snapshot is not: it is the server's copy,
+     * identified without asking the repository, so it stays clean (no pending work, nothing to
+     * checkpoint) while the repository is unreachable, unlike a program that failed the lookup below.
+     */
+    private boolean isTransientWork(DomainFile file) {
+        return !isPersistedWriteBatchProgram(file) && !isPublishedSnapshot(file);
     }
 
     private boolean isPersistedWriteBatchProgram(DomainFile file) {

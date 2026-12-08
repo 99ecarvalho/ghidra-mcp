@@ -39,6 +39,7 @@ import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.StampedLock;
 
 /**
@@ -86,9 +87,10 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     private final ThreadLocal<Boolean> checkoutScope = new ThreadLocal<>();
     private final StampedLock programLifetime = new StampedLock();
     private final ThreadLocal<Long> requestStamp = new ThreadLocal<>();
-    // Exactly the read endpoints for which the full request can be replayed.
-    private static final Set<String> RECOVERABLE_READS = Set.of(
-        "/get_xrefs_to", "/get_bulk_xrefs", "/list_functions", "/list_functions_enhanced");
+    // How long a read that found a dead repository handle waits for the requests in flight, so that the
+    // Program can be reopened without any other request using it, and how long a request waits for a
+    // Program that is being reopened.
+    private static final long STALE_RECOVERY_WAIT_SECONDS = 10;
 
     // Ghidra server connection manager
     private GhidraServerManager serverManager;
@@ -457,18 +459,30 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                     Response response = null;
                     Exception handlerFailure = null;
                     Map<String, Object> unreachable = null;
+                    // Without a write ticket a request only reads, so it can be answered again. A dry run
+                    // is not a read: it is a rolled-back write.
+                    boolean replayable = admittedWrite.get() == null
+                        && !"true".equalsIgnoreCase(query.get("dry_run"));
+                    String target = scanner.requestedProgram(ep.path(), query, body);
                     // A read of an open versioned Program fetches pages from the server on this thread.
                     // A silent route must end in a structured error, not hold the request (and the
                     // Program's lifetime lock) for ever. Leased writes work on the local checkout.
                     try (RepositoryOperationGuard.Watch watch = admittedWrite.get() != null ? null
                             : programProvider.repositoryGuard().watchRead(ep.path())) {
                         try {
-                            response = ep.handler().handle(query, body);
-                            if (response instanceof Response.ReadFailure failure && failure.staleProgramHandle()
-                                    && RECOVERABLE_READS.contains(ep.path()) && admittedWrite.get() == null
-                                    && (watch == null || watch.abortResult() == null)
-                                    && !"true".equalsIgnoreCase(query.get("dry_run"))) {
-                                response = recoverAndRead(ep, query, body, failure);
+                            // The repository session was replaced since the Program was opened: its
+                            // remote pages are gone, so reopen it first instead of failing the read.
+                            if (replayable && scanner.findParam(ep.path(), "program") != null
+                                    && programProvider.hasStaleSnapshot(target)) {
+                                response = recoverStaleRead(target, false);
+                            }
+                            if (response == null) {
+                                response = ep.handler().handle(query, body);
+                                if (replayable && isStaleSignal(response)
+                                        && (watch == null || watch.abortResult() == null)) {
+                                    response = recoverStaleRead(target, true);
+                                    if (response == null) response = ep.handler().handle(query, body);
+                                }
                             }
                         } catch (Exception e) {
                             handlerFailure = e;
@@ -971,7 +985,13 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
             String path, com.sun.net.httpserver.HttpHandler handler) {
         if (isAuthExempt(path) || "/mcp/schema".equals(path)) return handler;
         return exchange -> {
-            long stamp = programLifetime.tryReadLock();
+            // A Program being reopened is back within moments: wait for it rather than fail the request.
+            long stamp = 0;
+            try {
+                stamp = programLifetime.tryReadLock(STALE_RECOVERY_WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
             if (stamp == 0) {
                 writeResponse(exchange, JsonHelper.errorJson("A clean read-only Program is being reopened."),
                     503, "application/json; charset=UTF-8");
@@ -981,27 +1001,70 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
             try {
                 handler.handle(exchange);
             } finally {
-                programLifetime.unlock(requestStamp.get());
+                // 0: a stale-handle recovery gave the lock up and could not take it back.
+                long held = requestStamp.get();
                 requestStamp.remove();
+                if (held != 0) programLifetime.unlock(held);
             }
         };
     }
 
-    private Response recoverAndRead(EndpointDef endpoint, Map<String, String> query,
-            Map<String, Object> body, Response.ReadFailure failure) throws Exception {
-        // Never close a DomainObject held by another request. If any other
-        // operation is running, return the original error, not a queued retry.
-        long exclusive = programLifetime.tryConvertToWriteLock(requestStamp.get());
-        if (exclusive == 0) return failure;
-        requestStamp.set(exclusive);
-        try {
-            programProvider.recoverReadProgram(query.get("program"));
-        } catch (Exception error) {
-            Msg.warn(this, "Could not reopen stale read-only Program", error);
-            return new Response.ReadFailure(failure.message() + " Automatic reopen refused; "
-                + "check the repository and any pending local work.", true);
+    /** A read that failed on a dead remote buffer: through the typed failure, or the wrapped message. */
+    static boolean isStaleSignal(Response response) {
+        if (response instanceof Response.ReadFailure failure) return failure.staleProgramHandle();
+        if (response instanceof Response.Err error) return Response.mentionsStaleObject(error.message());
+        if (response instanceof Response.Text text) return Response.mentionsStaleObject(text.content());
+        return false;
+    }
+
+    /**
+     * Reopens the Program a read selected when its repository handle is dead. Never closes a DomainObject
+     * another request is using: this request gives up its share of the lifetime lock, waits for the
+     * others to finish, and takes it back as a reader once the Program is replaced.
+     *
+     * @return null when the read may run (again); otherwise the structured refusal to answer with
+     */
+    private Response recoverStaleRead(String target, boolean confirmedStale) {
+        long exclusive = takeProgramLifetimeExclusively();
+        if (exclusive == 0) {
+            return new Response.ReadFailure("The repository handle of this Program is stale and other "
+                + "requests are still using it, so it was not reopened.", true, JsonHelper.mapOf(
+                "recoverable", true, "reason", "requests_in_flight",
+                "recovery", "Repeat the read when the other requests have finished; nothing was changed."));
         }
-        return endpoint.handler().handle(query, body);
+        try {
+            HeadlessProgramProvider.StaleRecovery recovery =
+                programProvider.recoverStaleProgram(target, confirmedStale);
+            return recovery.refusal() == null ? null
+                : new Response.ReadFailure(recovery.refusal(), true, recovery.detail());
+        } finally {
+            requestStamp.set(programLifetime.tryConvertToReadLock(exclusive));
+        }
+    }
+
+    /** @return the write stamp now held by this request, or 0 when it could not be had (no lock is held then) */
+    private long takeProgramLifetimeExclusively() {
+        long held = requestStamp.get();
+        long exclusive = programLifetime.tryConvertToWriteLock(held);
+        if (exclusive != 0) {
+            requestStamp.set(exclusive);
+            return exclusive;
+        }
+        // Another request holds the lock. Two stale reads that each insisted on keeping their share
+        // would wait for one another for ever, so let go and queue for the exclusive lock.
+        programLifetime.unlockRead(held);
+        requestStamp.set(0L);
+        try {
+            exclusive = programLifetime.tryWriteLock(STALE_RECOVERY_WAIT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        if (exclusive == 0) {
+            requestStamp.set(programLifetime.tryReadLock());
+            return 0;
+        }
+        requestStamp.set(exclusive);
+        return exclusive;
     }
 
     private void handleAdmittedRequest(String path, HttpExchange exchange,
