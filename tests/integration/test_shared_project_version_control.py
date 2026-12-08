@@ -1122,6 +1122,49 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.assertEqual(status, 200, reply)
         self.assertIn("GetInitialValue", json.dumps(self.call("a", "/list_functions", program="Alpha")))
 
+    @unittest.skipUnless(StalledRoute.available(), "iptables, tc and ss are needed to break the route")
+    def test_reopening_a_stale_program_over_a_dropped_route_does_not_block_other_reads(self):
+        """TKE #1250: the repository part of a stale-handle recovery runs without the Programs' lifetime lock."""
+        self.restart_client_a()
+        self.ok(self.checkout("a", "/Gamma"))  # an owned checkout: its reads are local
+        self.load("a", "/Gamma")
+        self.load("a", "/Alpha")  # a published revision read page by page
+        self.assertIn("GetInitialValue", self.name("a", "Gamma"))
+        self.dispose_handle()
+        self.wait_for_rebuilt_session()
+        self.wait_for_stale(1)
+        self.route.drop()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            started = time.monotonic()
+            stale_reads = [pool.submit(self.call_response, "a", endpoint, program="Alpha", **query)
+                           for endpoint, query in (("/get_function_by_address", {"address": "1000"}),
+                                                   ("/decompile_function", {"address": "1000"}))]
+            local = []  # (seconds, status, text) of reads of the checked-out Program while the others are stuck
+            while not all(read.done() for read in stale_reads) and len(local) < 40:
+                begun = time.monotonic()
+                status, reply = self.call_response("a", "/get_function_by_address", address="1000",
+                                                   program="Gamma")
+                local.append((time.monotonic() - begun, status, json.dumps(reply)))
+                time.sleep(0.2)
+            results = [read.result(timeout=30) for read in stale_reads]
+            stuck_for = time.monotonic() - started
+        for seconds, status, text in local:
+            self.assertEqual(status, 200, local)
+            self.assertIn("GetInitialValue", text)
+            self.assertLess(seconds, 2, local)  # far below the 10 s connect bound
+        self.assertGreaterEqual(len(local), 3, "the stale reads were not outstanding long enough to be measured")
+        for status, reply in results:
+            self.assertEqual(status, 503, results)
+            self.assertIn("repository_unreachable", (reply.get("code"), reply.get("reason")), results)
+        self.assertLess(stuck_for, 25, results)
+        # The route returns: the very same read now reopens the Program once and answers.
+        self.route.reset()
+        self.wait_for(lambda: self.health_status() == 200, "health after the route returns")
+        self.wait_for(lambda: self.call_response("a", "/get_function_by_address", address="1000",
+                                                 program="Alpha")[0] == 200, "the stale Program recovers")
+        self.assertIn("GetInitialValue", self.name("a", "Alpha"))
+        self.assertEqual(self.health_of()["stale_program_handles"], 0)
+
     def stage_private_program(self, name, megabytes):
         client = self.processes["a"]
         client.terminate()

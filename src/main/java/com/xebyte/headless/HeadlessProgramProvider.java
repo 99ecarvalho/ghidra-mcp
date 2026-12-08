@@ -603,75 +603,132 @@ public class HeadlessProgramProvider implements ProgramProvider {
         static final StaleRecovery NOTHING = new StaleRecovery(false, null, Map.of());
     }
 
-    /** Whether a read of this Program (null: the current one) is known to hit a dead repository handle. */
-    boolean hasStaleSnapshot(String name) {
-        Program program = getProgram(name);
+    /** Whether a read of this Program is known to hit a dead repository handle. */
+    boolean hasStaleSnapshot(Program program) {
         return program != null && sessions.isStale(program);
     }
 
     /**
-     * Reopens a published snapshot whose repository handle is dead, at the same revision, or refuses with
-     * the reason and the step that resolves it. Only called with exclusive HTTP request admission. A
-     * Program with unsaved changes, an owned checkout or pending local work is never touched.
+     * What the repository part of a reopening left behind. A {@code fresh} Program is only a candidate:
+     * it replaces {@code stale} when {@link #swapStaleProgram} accepts it, and {@link #abandonStalePreparation}
+     * releases it otherwise. Without one, {@code outcome} is the final answer.
+     */
+    record StalePreparation(StaleRecovery outcome, Program stale, Program fresh, DomainFile opened, int version,
+            DomainFile file, boolean confirmedStale, Project project) {
+        static StalePreparation done(StaleRecovery outcome) {
+            return new StalePreparation(outcome, null, null, null, 0, null, false, null);
+        }
+    }
+
+    /**
+     * First half of reopening a published snapshot whose repository handle is dead: every call to the
+     * Ghidra Server (connect, refresh, file lookup, open of the fresh snapshot at the same revision). It
+     * takes no lock and does not hold the provider monitor, so a silent route delays only this request;
+     * nothing is installed. A Program with unsaved changes, an owned checkout or pending local work is
+     * refused here already, and again by {@link #swapStaleProgram} once the state may have moved.
      *
+     * @param stale the Program the read used
      * @param confirmedStale a read of this Program already failed with a dead remote object
      */
-    synchronized StaleRecovery recoverStaleProgram(String name, boolean confirmedStale) {
-        Program stale = getProgram(name);
-        if (stale == null || !(confirmedStale || sessions.isStale(stale))) return StaleRecovery.NOTHING;
+    StalePreparation prepareStaleRecovery(Program stale, boolean confirmedStale) {
+        Project active = project;
+        if (stale == null || active == null || !isOpenInstance(stale)
+                || !(confirmedStale || sessions.isStale(stale))) {
+            return StalePreparation.done(StaleRecovery.NOTHING);
+        }
         DomainFile opened = stale.getDomainFile();
         // Only a published snapshot has remote buffers; a failure elsewhere is not a stale handle.
-        if (project == null || !isPublishedSnapshot(opened)) return StaleRecovery.NOTHING;
-        ProjectData data = project.getProjectData();
+        if (!isPublishedSnapshot(opened)) return StalePreparation.done(StaleRecovery.NOTHING);
+        ProjectData data = active.getProjectData();
         RepositoryAdapter repository = data.getRepository();
         if (repository == null || !data.getProjectLocator().equals(opened.getProjectLocator())) {
-            return staleRefusal(stale, "not_in_shared_project",
+            return StalePreparation.done(staleRefusal(stale, "not_in_shared_project",
                 "The Program does not belong to the active shared project.",
-                "Close it with /close_program and open it again from the active project.");
+                "Close it with /close_program and open it again from the active project."));
         }
-        StaleRecovery unsaved = unsavedRefusal(stale, opened);
-        if (unsaved != null) return unsaved;
-        try {
-            requireIdleVersionControlProgram(stale);
-        } catch (IOException busy) {
-            return staleRefusal(stale, "program_busy", busy.getMessage(),
-                "Wait for the running operation to finish, then repeat the read.");
-        }
+        StaleRecovery early = unsavedRefusal(stale, opened);
+        if (early == null) early = busyRefusal(stale);
+        if (early != null) return StalePreparation.done(early);
+        int version = opened.getVersion();
         Program fresh;
+        DomainFile file;
         try {
             // The repository can recover independently of already-open DB buffers.
             repository.connect();
             // The project's folder view is rebuilt from the server after a new session: do not read it halfway.
             data.refresh(true);
-            DomainFile file = resolveVersionControlFile(opened.getPathname(), false, new LinkedHashMap<>());
+            file = resolveVersionControlFile(opened.getPathname(), false, new LinkedHashMap<>());
             StaleRecovery blocked = serverFileRefusal(stale, opened, file);
-            if (blocked != null) return blocked;
+            if (blocked != null) return StalePreparation.done(blocked);
             // Reopen only the exact file ID and original published revision.
-            fresh = openPublishedSnapshot(file, opened.getVersion());
+            fresh = openPublishedSnapshot(file, version);
         } catch (Exception failure) {
             Msg.warn(this, "Could not reopen stale read-only Program " + opened.getPathname(), failure);
             String what = failure.getClass().getSimpleName() + ": " + failure.getMessage();
             if (isConnectivityFailure(failure)) {
-                return staleRefusal(stale, "repository_unreachable", "The repository did not answer (" + what + ").",
+                return StalePreparation.done(staleRefusal(stale, "repository_unreachable",
+                    "The repository did not answer (" + what + ").",
                     "Restore the connection to the Ghidra Server, then repeat the read; the Program and any "
-                        + "local work are untouched.");
+                        + "local work are untouched."));
             }
-            return staleRefusal(stale, "reopen_failed", "The published revision did not reopen (" + what + ").",
+            return StalePreparation.done(staleRefusal(stale, "reopen_failed",
+                "The published revision did not reopen (" + what + ").",
                 "Check the file with /get_program_version_control_status; if it is gone or replaced, "
-                    + "close the Program with /close_program.");
+                    + "close the Program with /close_program."));
         }
         if (fresh == null || fresh == stale) {
-            return staleRefusal(stale, "reopen_failed", "The original published revision did not reopen.",
-                "Close it with /close_program and open it again with /load_program_from_project.");
+            return StalePreparation.done(staleRefusal(stale, "reopen_failed",
+                "The original published revision did not reopen.",
+                "Close it with /close_program and open it again with /load_program_from_project."));
         }
+        return new StalePreparation(null, stale, fresh, opened, version, file, confirmedStale, active);
+    }
+
+    /** Releases the candidate of a preparation that is not going to be installed. */
+    void abandonStalePreparation(StalePreparation preparation) {
+        if (preparation.fresh() == null) return;
+        try {
+            preparation.fresh().release(this);
+        } catch (RuntimeException closeError) {
+            Msg.warn(this, "Could not release an unused reopened snapshot", closeError);
+        }
+    }
+
+    /**
+     * Second half: installs the prepared snapshot in place of the stale Program. Only called with exclusive
+     * HTTP request admission, so no request is using the Program that is replaced. Everything the
+     * preparation relied on is checked again, because the lock was not held while the server answered:
+     * the stale Program must still be the open instance, unchanged, idle and eligible. The candidate is
+     * released when it is not installed.
+     *
+     * @return {@link StaleRecovery#NOTHING} when the stale Program is no longer the open one (closed or
+     *     already replaced): nothing is left to reopen
+     */
+    synchronized StaleRecovery swapStaleProgram(StalePreparation prepared) {
+        Program stale = prepared.stale();
+        Program fresh = prepared.fresh();
+        DomainFile opened = prepared.opened();
         boolean installed = false;
         try {
-            requireIdleVersionControlProgram(stale);
-            if (stale.isChanged()) {
+            if (project != prepared.project() || !isOpenInstance(stale)
+                    || !(prepared.confirmedStale() || sessions.isStale(stale))) {
+                return StaleRecovery.NOTHING;
+            }
+            if (stale.getDomainFile() != opened || !isPublishedSnapshot(opened)
+                    || opened.getVersion() != prepared.version()) {
+                return staleRefusal(stale, "reopen_failed",
+                    "The Program was replaced while it was being reopened.",
+                    "Close it with /close_program and open it again with /load_program_from_project.");
+            }
+            if (stale.isChanged() || opened.isChanged()) {
                 return staleRefusal(stale, "unsaved_changes",
                     "The Program changed while it was being reopened; local work was preserved.",
                     "Keep it with /checkpoint_write_batch, then /close_program and /load_program_from_project.");
             }
+            StaleRecovery busy = busyRefusal(stale);
+            if (busy != null) return busy;
+            StaleRecovery blocked = serverFileRefusal(stale, opened, prepared.file());
+            if (blocked != null) return blocked;
             String programName = stale.getName();
             try {
                 stale.release(this);
@@ -683,14 +740,28 @@ public class HeadlessProgramProvider implements ProgramProvider {
             if (currentProgram == stale) currentProgram = fresh;
             installed = true;
             sessions.recovered();
-            Msg.info(this, "Reopened " + opened.getPathname() + " at published revision " + opened.getVersion()
+            Msg.info(this, "Reopened " + opened.getPathname() + " at published revision " + prepared.version()
                 + " after its remote buffer became invalid.");
             return new StaleRecovery(true, null, Map.of());
-        } catch (IOException busy) {
-            return staleRefusal(stale, "program_busy", busy.getMessage(),
-                "Wait for the running operation to finish, then repeat the read.");
         } finally {
-            if (!installed) fresh.release(this);
+            if (!installed) abandonStalePreparation(prepared);
+        }
+    }
+
+    /** The Program is still tracked under its name, not closed and not replaced by another snapshot. */
+    private boolean isOpenInstance(Program program) {
+        return !program.isClosed() && openPrograms.get(program.getName()) == program;
+    }
+
+    private static final String BUSY_STEP = "Wait for the running operation to finish, then repeat the read.";
+
+    /** A running operation on the Program: it is not replaced under it. */
+    private StaleRecovery busyRefusal(Program stale) {
+        try {
+            requireIdleVersionControlProgram(stale);
+            return null;
+        } catch (IOException busy) {
+            return staleRefusal(stale, "program_busy", busy.getMessage(), BUSY_STEP);
         }
     }
 
