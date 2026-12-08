@@ -271,6 +271,20 @@ final class RepositoryOperationGuard {
         }
     }
 
+    private static final int BLOCKED_IN_FRAMES = 60;
+    private static final int BLOCKED_IN_REPLY_FRAMES = 25;
+
+    /** The frames of a stack as {@code class.method(File:line)}: code locations only, no arguments or values. */
+    static List<String> frames(StackTraceElement[] stack) {
+        List<String> out = new ArrayList<>();
+        for (StackTraceElement frame : stack) {
+            if (out.size() >= BLOCKED_IN_FRAMES) break;
+            out.add(frame.getClassName() + "." + frame.getMethodName()
+                + "(" + frame.getFileName() + ":" + frame.getLineNumber() + ")");
+        }
+        return out;
+    }
+
     /** A thread under {@link #watch}; close it when the bounded work ends. */
     final class Watch implements AutoCloseable {
         private final String operation;
@@ -290,17 +304,21 @@ final class RepositoryOperationGuard {
             if (aborted != null || closed) return;
             long blocked = sockets.blockedNanos(thread);
             if (blocked < stallNanos) return;
+            // Read before the sockets are closed: after the abort the thread unwinds and the frames are gone.
+            List<String> blockedIn = frames(thread.getStackTrace());
             int closedSockets = sockets.abortBlocked(thread, stallNanos);
             if (closedSockets == 0) return;
             long silentSeconds = TimeUnit.NANOSECONDS.toSeconds(blocked);
             Msg.warn(RepositoryOperationGuard.this, "Repository traffic of '" + operation + "' made no progress for "
-                + silentSeconds + " s; aborted " + closedSockets + " socket(s)");
+                + silentSeconds + " s; aborted " + closedSockets + " socket(s); thread '" + thread.getName()
+                + "' was blocked in:\n  " + String.join("\n  ", blockedIn));
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("success", false);
             out.put("code", UNREACHABLE);
             out.put("operation", operation);
             out.put("silent_seconds", silentSeconds);
             out.put("aborted_sockets", closedSockets);
+            out.put("blocked_in", blockedIn.subList(0, Math.min(blockedIn.size(), BLOCKED_IN_REPLY_FRAMES)));
             out.put("read_only", true);
             out.put("error", "The repository did not answer for " + silentSeconds + " s while '" + operation
                 + "' read data from the server; the call was aborted. Nothing was written, and the open "

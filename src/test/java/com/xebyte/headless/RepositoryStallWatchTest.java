@@ -104,6 +104,15 @@ public class RepositoryStallWatchTest extends TestCase {
         assertEquals(Boolean.TRUE, reader.aborted.get("read_only"));
         assertEquals(1, reader.aborted.get("aborted_sockets"));
         assertFalse(reader.aborted.containsKey("mutation_may_have_applied"));
+        // Where the thread stood when the watch aborted it (TKE #1262): the socket read and the code
+        // that waited in it, as locations only.
+        @SuppressWarnings("unchecked")
+        java.util.List<String> blockedIn = (java.util.List<String>) reader.aborted.get("blocked_in");
+        assertNotNull(blockedIn);
+        assertTrue(blockedIn.toString(), blockedIn.stream().anyMatch(frame -> frame.contains("SocketInputStream.read")));
+        assertTrue(blockedIn.toString(), blockedIn.stream().anyMatch(frame ->
+            frame.startsWith(Reader.class.getName() + ".run(")));
+        assertTrue(blockedIn.stream().allMatch(frame -> frame.matches("[\\w.$]+\\([^()]*:-?\\d+\\)")));
         assertTrue("answered after " + reader.elapsedMillis + " ms",
             reader.elapsedMillis >= STALL_MILLIS && reader.elapsedMillis < STALL_MILLIS + 2500);
 

@@ -176,6 +176,7 @@ public class SelectorPlacementTest extends TestCase {
         final HttpExchange exchange = mock(HttpExchange.class);
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
         final Map<String, Object> attributes = new LinkedHashMap<>();
+        final GhidraMCPHeadlessServer server = new GhidraMCPHeadlessServer();
     }
 
     private Http post(String route, String rawQuery, String json) throws Exception {
@@ -195,7 +196,18 @@ public class SelectorPlacementTest extends TestCase {
         Method m = GhidraMCPHeadlessServer.class.getDeclaredMethod("refuseMisplacedParams",
             HttpExchange.class, AnnotationScanner.class, EndpointDef.class);
         m.setAccessible(true);
-        return (Boolean) m.invoke(new GhidraMCPHeadlessServer(), h.exchange, scanner, endpoint(route));
+        return (Boolean) m.invoke(h.server, h.exchange, scanner, endpoint(route));
+    }
+
+    /** The parsed request the server keeps for the thread: never an exchange attribute (#1262). */
+    private static Object parsed(Http h, String accessor) throws Exception {
+        java.lang.reflect.Field field = GhidraMCPHeadlessServer.class.getDeclaredField("parsedRequest");
+        field.setAccessible(true);
+        Object request = ((ThreadLocal<?>) field.get(h.server)).get();
+        assertNotNull("the parsed request is kept for the thread", request);
+        Method read = request.getClass().getDeclaredMethod(accessor);
+        read.setAccessible(true);
+        return read.invoke(request);
     }
 
     public void testServerAnswers400BeforeAdmissionForABodyProgram() throws Exception {
@@ -215,10 +227,11 @@ public class SelectorPlacementTest extends TestCase {
             "{\"address\":\"0x00058600\",\"name\":\"tke_write_probe\"}");
         assertFalse(refuse(h, "/create_label"));
         verify(h.exchange, never()).sendResponseHeaders(org.mockito.ArgumentMatchers.anyInt(), anyLong());
+        assertTrue("nothing is shared through the exchange", h.attributes.isEmpty());
         @SuppressWarnings("unchecked")
-        Map<String, String> query = (Map<String, String>) h.attributes.get("tke.request.query");
+        Map<String, String> query = (Map<String, String>) parsed(h, "query");
         @SuppressWarnings("unchecked")
-        Map<String, Object> body = (Map<String, Object>) h.attributes.get("tke.request.body");
+        Map<String, Object> body = (Map<String, Object>) parsed(h, "body");
         assertEquals("libtkelib.so", query.get("program"));
         assertEquals("tke_write_probe", body.get("name"));
         assertFalse(body.containsKey("program"));
@@ -227,6 +240,6 @@ public class SelectorPlacementTest extends TestCase {
     public void testServerKeepsTheEmptySelectorRequestUnchanged() throws Exception {
         Http h = post("/create_label", null, "{\"address\":\"0x00058600\",\"name\":\"tke_write_probe\"}");
         assertFalse(refuse(h, "/create_label"));
-        assertEquals(List.of(), List.copyOf(((Map<?, ?>) h.attributes.get("tke.request.query")).keySet()));
+        assertEquals(List.of(), List.copyOf(((Map<?, ?>) parsed(h, "query")).keySet()));
     }
 }
