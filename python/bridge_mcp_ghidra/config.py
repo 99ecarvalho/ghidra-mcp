@@ -88,6 +88,7 @@ MANAGEMENT_TOOL_NAMES = {
     "apply_write_plan",
     "resolve_write_plan_step",
     "revise_write_plan_step",
+    "close_write_plan_batch",
     "checkout_program",
     "release_orphaned_checkout",
 }

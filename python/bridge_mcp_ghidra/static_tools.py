@@ -93,6 +93,24 @@ def revise_write_plan_step(
 
 
 @mcp.tool()
+def close_write_plan_batch(
+    plan_id: str, batch_id: str, evidence: dict, expected_revision: int,
+) -> str:
+    """Close a retained group whose checkout the server no longer holds, with recorded evidence.
+
+    For a group still listed "checked_out" after its checkout was undone or released elsewhere:
+    resolve_write_plan_step refuses it (no uncertain checkout operation). The bridge re-reads the
+    server now and closes only when the file identity matches, no server checkout has the group's
+    checkout id and the file has no native work, recovery or busy state. Evidence needs review
+    and the group's checkout_id. Read-only toward the backend: no lease, checkout, undo or write,
+    and nothing is replayed. The group becomes "closed" (observed state and the unpublished steps
+    kept under "closure") and the plan is never applied again; save a new plan for any remaining work.
+    """
+    return _plan_result(write_plans.close_write_plan_batch, plan_id, batch_id,
+                        evidence, expected_revision)
+
+
+@mcp.tool()
 def checkout_program(path: str, write_token: str) -> str:
     """Take an exclusive native checkout of one exact project file under an active write batch.
 

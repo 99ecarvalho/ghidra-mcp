@@ -11,6 +11,7 @@ Generic guidance for growing, shrinking, or rebuilding C/C++ structures in Ghidr
 | Grow/shrink total size, keep fields that still fit | `resize_struct` |
 | Set explicit ABI alignment on a fixed-layout, unpacked struct | `set_struct_alignment` |
 | Replace entire layout (export → edit → re-import) | `recreate_struct` |
+| Add a field inside padding or undefined bytes | `add_struct_field` with `offset` (or `modify_struct_field` with `offset:N`) |
 | Change one field's type | `modify_struct_field_type` or `embed_struct_field` (by-value nested struct) |
 | Remove unused `/Demangler` stub | `resolve_duplicate_type` |
 | Fix `void * this` after member-function prototype | `set_function_this_type` |
@@ -45,16 +46,41 @@ unpacked and its existing size must be a multiple of the requested power-of-two 
 The tool preserves the size, fields, and type identity. Review the alignment requirements
 of any packed aggregate that embeds it by value before publishing.
 
+## Fields inside padding
+
+`add_struct_field` with an `offset`, and `modify_struct_field` / `modify_struct_field_type`
+with `offset:N`, replace only the bytes the new field covers. Padding held as an explicit array
+field is split: with `char aPad[0x20]` at 0x20, an 8-byte field at 0x28 leaves `char[8]` at 0x20 (the
+head keeps the array's name and comment) and `char[0x18]` at 0x30. Undefined bytes are simply taken.
+Every other field, offset, size, name and the type identity stay as they were; the response lists
+`split_arrays` and `replaced_fields`.
+
+A field that would start inside another non-array field, or swallow one that does not start at the
+new offset, is refused with `field_overlap` and nothing changes: remove that field first with
+`remove_struct_field`. A field at the exact offset of an existing field replaces it (a non-array
+leaves its remaining bytes undefined). Leftover padding that is not a whole number of array
+elements stays undefined.
+
 ## `recreate_struct`
 
-Atomic delete (when allowed) + create from a `fields` JSON array (same shape as `create_struct`):
+Replace the whole layout of a structure from a `fields` JSON array (same shape as `create_struct`):
 
 ```http
 POST /recreate_struct
-{"name":"MyStruct","replace_placeholder":true,"force":false,"fields":[{"name":"magic","type":"uint","offset":0},{"name":"length","type":"uint","offset":4}]}
+{"name":"MyStruct","replace_placeholder":true,"force":true,"fields":[{"name":"magic","type":"uint","offset":0},{"name":"length","type":"uint","offset":4}]}
 ```
 
-Use when `resize_struct` cannot apply or you are rebuilding from `get_struct_layout` output.
+- An existing structure keeps its **identity**: its components are replaced in place, so the type
+  instance, universal ID, category and path stay, and every function, global, pointer and containing
+  structure that uses it stays valid. `force=true` is required to replace a full-sized structure.
+  Deleting and re-adding a type would turn all of those uses into `-BAD-`, so it is never done.
+- A size-1 `/Demangler` placeholder is the exception: it is deleted and the canonical type created
+  (`identity_preserved: false`), which is what `replace_placeholder` is for.
+- A same-named type that is not a structure (enum, typedef, union) is refused with
+  `type_identity_would_be_lost`; `delete_data_type` removes it explicitly.
+- The layout and `size` are validated before anything is written, so a refusal changes nothing.
+
+Use when `resize_struct` and `add_struct_field` cannot apply or you are rebuilding from `get_struct_layout` output.
 
 ## `create_struct` vs duplicates
 

@@ -874,7 +874,7 @@ public class EndpointRegistry {
             (q, b) -> dataTypeService.resizeStruct(bodyStr(b, "name"), bodyInt(b, "new_size", 0),
                 bodyBool(b, "preserve_fields", true), bodyBool(b, "force", false), str(q, "program")));
 
-        post("/recreate_struct", "Replace a structure with a new field layout (delete then create)",
+        post("/recreate_struct", "Replace a structure with a new field layout, keeping the type identity of an existing structure",
             params(bStr("name"), bJson("fields"), bInt("size", 0),
                 bBool("replace_placeholder", true), bBool("force", false), pProg()),
             (q, b) -> dataTypeService.recreateStruct(bodyStr(b, "name"), bodyFieldsJson(b, "fields"),

@@ -671,6 +671,107 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.ok(self.call("a", "/server/version_control/undo_checkout",
                           {"path": program_path, "keep": False}))
 
+    def test_fields_inside_padding_keep_layout_and_identity_across_checkin(self):
+        """#1239: a field placed in padding replaces only its bytes, and replacing a layout keeps the type."""
+        program_path = "/Contract"
+        program = program_path[1:]
+
+        def write(endpoint, body):
+            return self.call("a", endpoint, body, program=program)
+
+        def rows(name, role="a"):
+            text = self.call(role, "/get_struct_layout", struct_name=name, program=program)["text"]
+            table = []
+            for line in text.splitlines():
+                cells = [cell.strip() for cell in line.split("|")]
+                if len(cells) == 4 and cells[0].isdigit():
+                    table.append((int(cells[0]), int(cells[1]), cells[2], cells[3]))
+            return table
+
+        def uses(role="a"):
+            """Everything that points at Manifest: a containing struct, a function and a global."""
+            holder = self.call(role, "/get_struct_layout", struct_name="Holder", program=program)["text"]
+            function = json.dumps(self.call(role, "/get_function_by_address", address="1000", program=program))
+            data = json.dumps(self.call(role, "/list_data_items", program=program))
+            return holder, function, data
+
+        def assert_uses_survive(role="a"):
+            holder, function, data = uses(role)
+            self.assertNotIn("-BAD-", holder + function + data)
+            self.assertRegex(holder, r"\|\s*Manifest\s*\|\s*inner")
+            self.assertRegex(holder, r"\|\s*Manifest \*\s*\|\s*pManifest")
+            self.assertIn("Manifest", function)
+            self.assertIn("Manifest", data)
+
+        initial = [(0, 4, "uint", "dwMagic"), (4, 4, "uint", "dwVersion"), (8, 24, "char[24]", "aName"),
+                   (32, 32, "char[32]", "aPad"), (64, 4, "uint", "dwTail")]
+        in_padding = [(0, 4, "uint", "dwMagic"), (4, 4, "uint", "dwVersion"), (8, 24, "char[24]", "aName"),
+                      (32, 8, "char[8]", "aPad"), (40, 16, "char[16]", "aVersionStr"),
+                      (56, 8, "char[8]", "aModelStr"), (64, 4, "uint", "dwTail")]
+
+        # 1. Build the structure with explicit padding, its users, and publish.
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        self.ok(write("/create_struct", {"name": "Manifest", "fields": [
+            {"name": "dwMagic", "type": "uint", "offset": 0}, {"name": "dwVersion", "type": "uint", "offset": 4},
+            {"name": "aName", "type": "char[24]", "offset": 8}, {"name": "aPad", "type": "char[32]", "offset": 32},
+            {"name": "dwTail", "type": "uint", "offset": 64}]}))
+        self.ok(write("/create_struct", {"name": "Holder", "fields": [
+            {"name": "inner", "type": "Manifest", "offset": 0},
+            {"name": "pManifest", "type": "Manifest *", "offset": 68}]}))
+        self.ok(write("/apply_data_type", {"address": "2000", "type_name": "Manifest", "clear_existing": True}))
+        self.ok(write("/set_function_prototype",
+                      {"function_address": "1000", "prototype": "int GetInitialValue(Manifest * pManifest)"}))
+        self.assertEqual(rows("Manifest"), initial)
+        assert_uses_survive()
+        self.ok(self.call("a", "/checkin_program", {"path": program_path, "comment": "Manifest with padding",
+                                                     "keep_checked_out": False}))
+
+        # 2. Place the two /fwupdater fields inside the padding array under a new checkout.
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        cut = self.denied(write("/add_struct_field", {
+            "struct_name": "Manifest", "field_name": "wBad", "field_type": "ushort", "offset": 2}))
+        self.assertEqual(cut["error"], "field_overlap", cut)
+        self.assertEqual(rows("Manifest"), initial)
+        first = self.ok(write("/add_struct_field", {
+            "struct_name": "Manifest", "field_name": "aVersionStr", "field_type": "char[16]", "offset": 40}))
+        self.assertEqual([item["field_name"] for item in first["split_arrays"]], ["aPad"], first)
+        self.ok(write("/modify_struct_field", {
+            "struct_name": "Manifest", "field_name": "offset:0x38", "new_type": "char[8]",
+            "new_name": "aModelStr"}))
+        self.assertEqual(rows("Manifest"), in_padding)
+        assert_uses_survive()
+        published = self.ok(self.call("a", "/checkin_program", {
+            "path": program_path, "comment": "versionStr and modelStr inside padding", "keep_checked_out": False}))
+        self.assertTrue(published["version_bumped"], published)
+
+        # 3. Another client sees the exact layout, and nothing that used the type turned into -BAD-.
+        self.load("b", program_path)
+        self.assertEqual(rows("Manifest", "b"), in_padding)
+        assert_uses_survive("b")
+
+        # 4. Replacing the whole layout keeps the type: the users still resolve it, here and for the other client.
+        self.ok(self.checkout("a", program_path))
+        self.load("a", program_path)
+        replaced = self.ok(write("/recreate_struct", {"name": "Manifest", "force": True, "size": 68, "fields": [
+            {"name": "dwMagic", "type": "uint", "offset": 0}, {"name": "aBody", "type": "byte[32]", "offset": 8},
+            {"name": "dwTail", "type": "uint", "offset": 64}]}))
+        self.assertIs(replaced["identity_preserved"], True, replaced)
+        self.assertEqual(rows("Manifest"), [(0, 4, "uint", "dwMagic"), (8, 32, "byte[32]", "aBody"),
+                                            (64, 4, "uint", "dwTail")])
+        assert_uses_survive()
+        self.ok(write("/create_enum", {"name": "Mode", "values": {"A": 1}, "size": 4}))
+        refused = self.denied(write("/recreate_struct", {"name": "Mode", "force": True, "fields": [
+            {"name": "dwX", "type": "uint"}]}))
+        self.assertEqual(refused["error"], "type_identity_would_be_lost", refused)
+        self.ok(self.call("a", "/checkin_program", {"path": program_path, "comment": "Replace the layout in place",
+                                                     "keep_checked_out": False}))
+        self.ok(self.call("b", "/update_program", {"path": program_path}))
+        self.assertEqual(rows("Manifest", "b"), [(0, 4, "uint", "dwMagic"), (8, 32, "byte[32]", "aBody"),
+                                                 (64, 4, "uint", "dwTail")])
+        assert_uses_survive("b")
+
     def test_health_reports_repository_loss_after_server_restart(self):
         original = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
         status, health = self.call_response("a", "/health")

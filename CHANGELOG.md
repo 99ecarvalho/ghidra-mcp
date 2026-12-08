@@ -54,6 +54,34 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- `add_struct_field` and `modify_struct_field` no longer destroy the padding next
+  to a new field. A field placed at an offset replaces only the bytes it covers:
+  undefined bytes are taken, and padding held as an explicit array field is split
+  (`char pad[0x20]` plus 8 bytes at 0x28 leaves `char[8]` at 0x20 and `char[0x18]`
+  at 0x30, the head keeping the array's name and comment). Other fields, offsets,
+  sizes, names and the type identity are untouched, so a `Manifest`-style struct can
+  gain `versionStr`/`modelStr` inside its padding. `modify_struct_field` with
+  `offset:N` inside padding places the type at N (it used to answer
+  `field_not_found`), and a type change keeps the field's own name and comment.
+  A field that would cut into or swallow another non-array field is refused with
+  `field_overlap` and nothing changes; responses list `split_arrays` and
+  `replaced_fields`.
+- `recreate_struct` (and `create_struct` with `replace_placeholder`) no longer
+  delete the type of an existing structure, which turned every function, global,
+  pointer and containing structure that used it into `-BAD-`. The components are
+  replaced in place: same instance, universal ID, category and path, and
+  self-referencing fields point at the surviving type. A same-named type that is not
+  a structure is refused with `type_identity_would_be_lost` (`delete_data_type` is the
+  explicit tool); a size-1 `/Demangler` stub is still deleted and replaced, reported as
+  `identity_preserved: false`. The layout is validated before the transaction opens.
+- A write-plan group whose native checkout the server no longer holds (undone or
+  released outside the plan) can be closed with `close_write_plan_batch`.
+  `resolve_write_plan_step` had nothing to resolve (`No uncertain checkout
+  operation`), so the plan stayed `checked_out` for ever. The bridge re-reads the
+  server, requires the exact file identity, no server checkout with the group's
+  checkout id and no native work on the file, then records the observed state and
+  the evidence; the plan becomes `closed` and is never applied again. No lease,
+  checkout, undo or write happens and nothing is replayed.
 - Repository calls no longer hang for ever on a silent server (a client whose
   firewall grant, such as SPA, expired). Version control, repository
   administration and program loading run under a stall watchdog (60 s without

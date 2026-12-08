@@ -55,13 +55,17 @@ class FakeHTTP:
         self.on_begin = None
         self.reject_names = set()
         self.write_bodies = []
+        self.foreign_checkout = None
 
     def status(self):
         return {"success": True, "file_id": self.file_id, "local_version": self.version,
                 "server_version": self.version, "checked_out": self.checkout is not None,
                 "checked_out_exclusive": self.checkout is not None, "checkout_id": self.checkout,
                 "dirty": self.dirty, "modified_since_checkout": self.modified,
-                "busy": False, "recovery_available": False}
+                "busy": False, "recovery_available": False,
+                "checkouts": [{"checkout_id": self.checkout, "owner": "reviewer", "local": True}]
+                if self.checkout is not None else [] if self.foreign_checkout is None else
+                [{"checkout_id": self.foreign_checkout, "owner": "someone-else", "local": False}]}
 
     def schema(self):
         tools = [{"path": path, "method": "POST", "params": []} for path in (
@@ -963,3 +967,201 @@ def test_release_orphaned_checkout_passes_a_refusal_through_unchanged(monkeypatc
     monkeypatch.setattr(static_tools.dispatch, "dispatch_post", lambda *a, **k: refusal)
     assert static_tools.release_orphaned_checkout("/Main/Delta", 7, "tok") == refusal
 
+
+
+# ---------------------------------------------------------------- close_write_plan_batch
+
+def retained_group_whose_checkout_was_undone_elsewhere(environment):
+    """The plan-b8d4c5f9 shape: a reviewed group still "checked_out", its checkout long gone."""
+    plan_id = save()
+    environment.fail_operation_response = True
+    assert not apply(plan_id)["success"] and environment.checkout == 123
+    doc = PlanStore().get(plan_id)
+    write_plans.resolve_write_plan_step(plan_id, "group-0", "step-0", "not_applied", {
+        "review": "The rename never reached the program",
+        "checkpoint_id": environment.checkpoint_id}, doc["revision"])
+    # Someone undid the checkout outside the plan, then the server was restarted.
+    environment.checkout, environment.modified, environment.dirty = None, False, False
+    return plan_id
+
+
+def close_evidence(**extra):
+    return {"review": "Checkout 123 was undone long ago; the server shows none", "checkout_id": 123, **extra}
+
+
+def test_group_whose_checkout_is_gone_cannot_be_resolved_but_can_be_closed(environment):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    doc = PlanStore().get(plan_id)
+    batch = doc["journal"]["batches"]["group-0"]
+    assert batch["state"] == "checked_out" and batch["checkout_id"] == 123
+    with pytest.raises(PlanError, match="No uncertain checkout operation.*close_write_plan_batch"):
+        write_plans.resolve_write_plan_step(plan_id, "group-0", "$checkout", "not_acquired", {
+            "review": "checkout was undone", "checkpoint_id": environment.checkpoint_id}, doc["revision"])
+    assert not apply(plan_id, recover=True)["success"]  # nothing to continue; never replays
+    writes, commits = environment.writes, environment.commits
+    doc = PlanStore().get(plan_id)
+    before = len(environment.calls)
+
+    closed = write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+
+    assert closed["success"] and closed["revision"] == doc["revision"] + 1
+    batch = closed["journal"]["batches"]["group-0"]
+    assert batch["state"] == "closed" and closed["journal"]["state"] == "closed"
+    closure = batch["closure"]
+    assert closure["reason"] == "checkout_not_held" and closure["checkout_id"] == 123
+    assert closure["previous"]["state"] == "checked_out"
+    assert closure["observed"]["server_checkout_ids"] == [] and closure["observed"]["server_version"] == 7
+    assert closure["unpublished_steps"] == ["step-0", "step-1"]
+    assert closure["evidence"]["review"].startswith("Checkout 123")
+    assert batch["resolutions"][-1]["disposition"] == "closed"
+    # only the schema and the status were read: no lease, checkout, undo, write or checkpoint
+    assert environment.calls[before:] == [call for call in environment.calls[before:]
+                                          if call[1] in ("/mcp/schema", "/get_program_version_control_status")]
+    assert environment.writes == writes and environment.commits == commits and not environment.active
+    assert PlanStore().get(plan_id)["journal"]["batches"]["group-0"]["state"] == "closed"
+
+    calls = len(environment.calls)
+    again = apply(plan_id, recover=True)
+    assert not again["success"] and again["code"] == "closed"
+    assert len(environment.calls) == calls
+    with pytest.raises(PlanError, match="closed"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), closed["revision"])
+    with pytest.raises(PlanError, match="closed"):
+        write_plans.resolve_write_plan_step(plan_id, "group-0", "step-0", "applied", {
+            "review": "x", "checkpoint_id": None}, closed["revision"])
+
+
+def test_close_names_the_other_groups_it_leaves_unexecuted(environment):
+    plan_id = save(2)
+    environment.fail_operation_response = True
+    assert not apply(plan_id)["success"]
+    environment.checkout, environment.modified = None, False
+    doc = PlanStore().get(plan_id)
+    closed = write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+    assert closed["journal"]["batches"]["group-0"]["closure"]["unexecuted_groups"] == ["group-1"]
+    assert closed["journal"]["batches"]["group-1"]["state"] == "pending"
+
+
+def test_close_refuses_while_the_server_still_holds_the_checkout(environment):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    environment.checkout = 123
+    doc = PlanStore().get(plan_id)
+    with pytest.raises(PlanError, match="still holds checkout 123"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+    assert PlanStore().get(plan_id) == doc
+
+
+def test_close_refuses_when_the_status_does_not_prove_the_checkout_gone(environment):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    doc = PlanStore().get(plan_id)
+    # the repository lists it although the local project does not record it (an orphaned checkout)
+    original = environment.status
+    environment.status = lambda: {**original(), "checkouts": [{"checkout_id": 123, "owner": "me", "local": False}]}
+    with pytest.raises(PlanError, match="still holds checkout 123"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+    # a server that does not report its checkouts proves nothing
+    environment.status = lambda: {k: v for k, v in original().items() if k != "checkouts"}
+    with pytest.raises(PlanError, match="did not report its checkouts"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+    assert PlanStore().get(plan_id) == doc
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("dirty", True, "Native work"), ("modified", True, "Native work"),
+    ("file_id", "other-file", "File identity conflict")])
+def test_close_refuses_local_native_work_or_a_replaced_file(environment, field, value, message):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    doc = PlanStore().get(plan_id)
+    setattr(environment, field, value)
+    with pytest.raises(PlanError, match=message):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+    assert PlanStore().get(plan_id) == doc
+
+
+def test_close_records_but_never_touches_a_later_checkout_by_someone_else(environment):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    environment.foreign_checkout = 777
+    doc = PlanStore().get(plan_id)
+    closed = write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+    assert closed["journal"]["batches"]["group-0"]["closure"]["observed"]["server_checkout_ids"] == [777]
+    assert "/server/version_control/undo_checkout" not in environment.endpoints()
+
+
+def test_close_requires_review_the_exact_checkout_and_the_current_revision(environment):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    doc = PlanStore().get(plan_id)
+    calls = len(environment.calls)
+    for evidence, message in [
+            ({"checkout_id": 123}, "reviewed evidence"), ({"review": "  ", "checkout_id": 123}, "reviewed evidence"),
+            ({"review": "gone"}, "checkout_id is required"),
+            ({"review": "gone", "checkout_id": 9}, "does not match the checkout")]:
+        with pytest.raises(PlanError, match=message):
+            write_plans.close_write_plan_batch(plan_id, "group-0", evidence, doc["revision"])
+    with pytest.raises(PlanError, match="Revision conflict"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"] - 1)
+    with pytest.raises(PlanError, match="Unknown batch_id"):
+        write_plans.close_write_plan_batch(plan_id, "nope", close_evidence(), doc["revision"])
+    with pytest.raises(PlanError, match="Credentials"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(write_token="abc"), doc["revision"])
+    assert len(environment.calls) == calls  # all refused before any backend read
+    assert PlanStore().get(plan_id) == doc
+
+
+def test_close_refuses_groups_that_are_not_retained_checkouts(environment):
+    plan_id = save(2)
+    assert apply(plan_id)["success"]
+    doc = PlanStore().get(plan_id)
+    with pytest.raises(PlanError, match="was published"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+    waiting = save(2)
+    # the repository moved to version 8 with the first plan, so this one (base 7) stops before any lease
+    assert not apply(waiting)["success"]
+    doc = PlanStore().get(waiting)
+    assert doc["journal"]["batches"]["group-1"]["state"] == "pending"
+    with pytest.raises(PlanError, match="never took a checkout"):
+        write_plans.close_write_plan_batch(waiting, "group-1", close_evidence(), doc["revision"])
+    assert PlanStore().get(waiting) == doc
+
+
+@pytest.mark.parametrize("lifecycle", ["checkout_started", "release_started", "commit_started"])
+def test_close_leaves_uncertain_lifecycle_operations_to_their_own_resolution(environment, lifecycle):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    store = PlanStore()
+    doc = store.get(plan_id)
+    doc["journal"]["batches"]["group-0"]["state"] = lifecycle
+    store.record(doc)
+    doc = store.get(plan_id)
+    with pytest.raises(PlanError, match="resolve .checkout or .commit"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+    assert store.get(plan_id) == doc
+
+
+def test_close_refuses_an_uncertain_lease_release(environment):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    store = PlanStore()
+    doc = store.get(plan_id)
+    batch = doc["journal"]["batches"]["group-0"]
+    batch.update(lease_released=False, lease_release_error="timeout")
+    store.record(doc)
+    doc = store.get(plan_id)
+    with pytest.raises(PlanError, match="lease release"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+
+
+def test_close_refuses_a_changed_backend_target(environment, monkeypatch):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    doc = PlanStore().get(plan_id)
+    monkeypatch.setattr(state, "_active_tcp", "http://127.0.0.1:48124")
+    monkeypatch.setattr(transport, "tcp_request", lambda *args, **kwargs: (json.dumps(environment.schema()), 200))
+    with pytest.raises(PlanError, match="backend target changed"):
+        write_plans.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"])
+    assert PlanStore().get(plan_id) == doc
+
+
+def test_close_tool_is_exposed_and_reports_failures_as_json(environment):
+    plan_id = retained_group_whose_checkout_was_undone_elsewhere(environment)
+    doc = PlanStore().get(plan_id)
+    refused = json.loads(static_tools.close_write_plan_batch(plan_id, "group-0", {"review": "x"}, doc["revision"]))
+    assert refused["success"] is False and "checkout_id" in refused["error"]
+    closed = json.loads(static_tools.close_write_plan_batch(plan_id, "group-0", close_evidence(), doc["revision"]))
+    assert closed["success"] is True and closed["journal"]["state"] == "closed"
