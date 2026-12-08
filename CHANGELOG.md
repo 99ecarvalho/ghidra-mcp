@@ -54,6 +54,14 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- The shared-project integration harness no longer writes Python bytecode into the bridge dependencies it is
+  given. `GHIDRA_SHARED_TEST_BRIDGE_DEPS` may name the site-packages of a verified, read-only release; inside
+  `unshare -Urn` the test process is root of its user namespace and ignores that release's 0500/0400 modes, so
+  a probe importing from it left `__pycache__` behind and the release's verification then refused to start the
+  bridge. The harness now copies the dependencies once into its own temporary directory (`tests/integration/
+  bridge_deps.py`, links refused, caches left out) and starts every Python child with an explicit `-B`
+  (`-I` ignores `PYTHONDONTWRITEBYTECODE`). `tests/integration/test_bridge_deps_isolation.py` reproduces the
+  namespace-root case against a read-only release-like tree and asserts that no cache appears.
 - Concurrent requests to one route no longer see each other's parameters. The headless server handed the
   parsed query and body from admission to the handler through `HttpExchange` attributes, which the JDK keeps
   per route (`HttpContext`) and not per request: a read of one Program could run as a read of another (a

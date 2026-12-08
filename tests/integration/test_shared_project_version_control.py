@@ -2,7 +2,9 @@
 
 Build test classes, then run this file with GHIDRA_HOME and
 GHIDRA_SHARED_TEST_CLASSPATH (test-classes, classes and the SDK runtime jars).
-Set GHIDRA_SHARED_TEST_BRIDGE_DEPS to isolated MCP dependencies when the host Python lacks them.
+Set GHIDRA_SHARED_TEST_BRIDGE_DEPS to isolated MCP dependencies when the host Python lacks them. The
+harness copies them into its own temporary directory and starts every Python child with -B (bridge_deps.py);
+the given directory, possibly a verified read-only release, is only read.
 Before unshare, export GHIDRA_SHARED_TEST_HOST_NETNS=$(stat -Lc %i /proc/self/ns/net).
 Linux: unshare -Urn sh -c 'ip link set lo up; python3 tests/integration/test_shared_project_version_control.py'
 The runner refuses the host network namespace. TKE_SCRATCH optionally selects the temporary parent.
@@ -25,7 +27,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from stalled_route import StalledRoute
+sys.dont_write_bytecode = True  # the harness may run with a read-only release on its PYTHONPATH (#1272)
+
+import bridge_deps  # noqa: E402
+from stalled_route import StalledRoute  # noqa: E402
 
 
 @unittest.skipUnless(os.environ.get("GHIDRA_SHARED_TEST_CLASSPATH"), "opt-in SDK integration fixture")
@@ -217,25 +222,19 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.assertIn(name, self.name(role))
 
     def verify_real_bridge(self):
-        env = dict(os.environ)
-        env.pop("GHIDRA_MCP_AUTH_TOKEN", None)
-        env.pop("PYTHONOPTIMIZE", None)
-        env["PYTHONPATH"] = os.environ.get("GHIDRA_SHARED_TEST_BRIDGE_DEPS", "")
+        env = bridge_deps.environment(os.environ, bridge_deps.dependencies())
         probe = Path(__file__).with_name("shared_bridge_probe.py")
-        result = subprocess.run([sys.executable, str(probe)], env=env, text=True,
+        result = subprocess.run(bridge_deps.command(probe), env=env, text=True,
                                 input=json.dumps({"url": "http://127.0.0.1:18201", "token": self.tokens["a"]}),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("GetBridgeValue", self.name("a", "Gamma"))
 
     def plan_probe(self, mode, **arguments):
-        env = dict(os.environ)
-        env.pop("GHIDRA_MCP_AUTH_TOKEN", None)
-        env.pop("PYTHONOPTIMIZE", None)
-        env["PYTHONPATH"] = os.environ.get("GHIDRA_SHARED_TEST_BRIDGE_DEPS", "")
+        env = bridge_deps.environment(os.environ, bridge_deps.dependencies())
         env["GHIDRA_MCP_WRITE_PLAN_DB"] = str(self.root / "bridge-state" / "write-plans.sqlite3")
         probe = Path(__file__).with_name("write_plan_probe.py")
-        result = subprocess.run([sys.executable, str(probe)], env=env, text=True,
+        result = subprocess.run(bridge_deps.command(probe), env=env, text=True,
                                 input=json.dumps({"url": "http://127.0.0.1:18201", "mode": mode, **arguments}),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=35)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
