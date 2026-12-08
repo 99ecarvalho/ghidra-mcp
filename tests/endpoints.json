@@ -56,7 +56,7 @@
         "offset",
         "program"
       ],
-      "description": "Add struct field"
+      "description": "Add a field to a structure: appended when offset is omitted, otherwise placed at that byte offset. Only the bytes the field covers change: undefined bytes and padding held as an explicit array field are split (the remaining padding stays as arrays of the same element type at the right offsets), other fields, offsets, names and the type identity are untouched. A field that would cut into another non-array field is refused with field_overlap; the response lists split_arrays and replaced_fields."
     },
     {
       "path": "/analysis_status",
@@ -2050,7 +2050,7 @@
         "new_name",
         "program"
       ],
-      "description": "Modify struct field"
+      "description": "Modify a field in a structure. Fields can be identified by name or by offset (for unnamed fields); offset:N inside undefined bytes or an explicit padding array places the new type at N. A new type replaces only the bytes it covers (the rest of a padding array stays as arrays, other fields and the type identity are untouched; a cut into another non-array field is refused with field_overlap). For layout size changes (grow/shrink padding), use resize_struct instead of manual delete+create."
     },
     {
       "path": "/modify_struct_field_type",
@@ -2166,7 +2166,7 @@
         "force",
         "program"
       ],
-      "description": "Replace a structure in one step: optionally remove an existing same-named type, then create with fields JSON (same shape as create_struct). Use when resize_struct cannot apply or you are rebuilding layout from get_struct_layout export. Set force=true to delete a non-stub type that is not referenced."
+      "description": "Replace a structure's layout in one step from a fields JSON (same shape as create_struct). An existing structure keeps its identity: its components are replaced in place (same type instance, ID and path), so every function, global, pointer and containing structure that uses it stays valid; force=true is required to replace a full-sized one. A size-1 /Demangler placeholder is deleted and the canonical type created (identity_preserved=false in the response). A same-named type that is not a structure is refused with type_identity_would_be_lost (delete_data_type removes it explicitly). Use when resize_struct or add_struct_field cannot apply or you are rebuilding the layout from a get_struct_layout export."
     },
     {
       "path": "/remove_function_tag",

@@ -254,6 +254,8 @@ def _apply(plan_id, recover, cancel, store=None, backend_factory=PinnedBackend):
         journal = doc["journal"]
         if journal.get("state") == "completed":
             return {"success": True, "code": "completed", **doc}
+        if journal.get("state") == "closed":
+            return {"success": False, "code": "closed", **doc}
         try:
             if cancel.is_set():
                 _record(store, doc, state="cancelled")
@@ -355,6 +357,8 @@ def resolve_write_plan_step(plan_id, batch_id, step_id, disposition, evidence, e
         batch = journal.get("batches", {}).get(batch_id)
         if batch is None:
             raise PlanError("Unknown batch_id")
+        if batch["state"] == "closed":
+            raise PlanError("Group " + batch_id + " was closed; its journal is final")
         if step_id == "$lease":
             if disposition != "released" or not batch.get("lease_release_error") or batch.get("lease_released"):
                 raise PlanError("No uncertain lease release, or disposition is not released")
@@ -362,7 +366,10 @@ def resolve_write_plan_step(plan_id, batch_id, step_id, disposition, evidence, e
             batch.pop("lease_release_error", None)
         elif step_id == "$checkout":
             if batch["state"] not in ("checkout_started", "release_started"):
-                raise PlanError("No uncertain checkout operation")
+                raise PlanError(
+                    "No uncertain checkout operation"
+                    + ("; the group still lists its retained checkout. If the server no longer holds it, "
+                       "close the group with close_write_plan_batch" if batch["state"] == "checked_out" else ""))
             if disposition == "not_acquired":
                 batch["state"] = "pending"
                 batch.pop("checkout_id", None)
@@ -480,4 +487,91 @@ def revise_write_plan_step(plan_id, batch_id, step_id, arguments, evidence, expe
         journal.pop("rejected_step", None)
         journal["state"] = "reviewed"
         store.revise(doc)
+        return {"success": True, **doc}
+
+
+def close_write_plan_batch(plan_id, batch_id, evidence, expected_revision, backend_factory=PinnedBackend):
+    """Close a retained group whose native checkout the server no longer holds.
+
+    A group stays "checked_out" until its checkout is published or undone through the plan. When the
+    checkout was undone or released elsewhere (another tool, a restart, an operator), nothing in the
+    journal can say so, and resolve_write_plan_step has no uncertain operation to resolve. This closes
+    the group on facts the server confirms *now*: the exact file identity, no server checkout with the
+    group's checkout id, and no local native work, recovery or busy state on the file. Evidence must name
+    that checkout_id and carry a nonempty review.
+
+    Read-only toward the backend (schema and version-control status): no lease, no checkout, no
+    undo, no write, and nothing is replayed. The group becomes "closed" with the observed state and
+    the steps that were never published recorded under "closure"; the plan's journal becomes "closed"
+    and is never applied again, so the remaining work needs a new plan saved on the current version.
+    Only a retained, lease-free group qualifies; uncertain check-in or checkout operations keep
+    their own $commit / $checkout resolutions.
+    """
+    reject_credentials(evidence)
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("review"), str) or not evidence["review"].strip():
+        raise PlanError("Explicit nonempty reviewed evidence is required")
+    if evidence.get("checkout_id") is None:
+        raise PlanError("Reviewed checkout_id is required: name the checkout the group lists as retained")
+    store = PlanStore()
+    with store.execution(plan_id):
+        doc = store.get(plan_id)
+        if doc["revision"] != expected_revision:
+            raise PlanError("Revision conflict; review the latest execution journal")
+        plan, journal = doc["plan"], doc["journal"]
+        batch = journal.get("batches", {}).get(batch_id)
+        if batch is None:
+            raise PlanError("Unknown batch_id")
+        state_name = batch["state"]
+        if state_name == "closed":
+            raise PlanError("Group " + batch_id + " is already closed")
+        if state_name == "committed":
+            raise PlanError("Group " + batch_id + " was published; there is nothing to close")
+        if state_name == "pending":
+            raise PlanError("Group " + batch_id + " never took a checkout; it is not retained")
+        if state_name != "checked_out" or batch.get("checkout_id") is None:
+            raise PlanError("Group " + batch_id + " is in uncertain lifecycle state " + state_name
+                            + "; resolve $checkout or $commit with resolve_write_plan_step instead")
+        if batch.get("lease_release_error") and not batch.get("lease_released"):
+            raise PlanError("Uncertain lease release; explicitly review and resolve $lease first")
+        if evidence["checkout_id"] != batch["checkout_id"]:
+            raise PlanError("Reviewed checkout_id does not match the checkout retained by the group")
+
+        backend = backend_factory()
+        if journal.get("target") not in (None, backend.target):
+            raise PlanError("Captured backend target changed; reconnect to the intended backend")
+        path = plan["program_path"]
+        status = backend.status(path)
+        if status.get("file_id") != plan["file_id"]:
+            raise PlanError("File identity conflict; the path no longer names the planned file")
+        held = status.get("checkouts")
+        if not isinstance(held, list):
+            raise PlanError("The server did not report its checkouts; the checkout cannot be shown to be gone")
+        retained = batch["checkout_id"]
+        if status.get("checkout_id") == retained or any(
+                isinstance(item, dict) and item.get("checkout_id") == retained for item in held):
+            raise PlanError("The server still holds checkout " + str(retained) + "; continue with "
+                            "apply_write_plan(recover=true) or undo it through the plan, not close")
+        if not _clean(status):
+            raise PlanError("Native work, recovery or a busy state is present on the file; review and clear it "
+                            "first. It is neither published nor discarded by closing a group")
+        observed = {key: status.get(key) for key in (
+            "file_id", "local_version", "server_version", "checked_out", "checkout_id", "open")}
+        observed["server_checkout_ids"] = [item.get("checkout_id") for item in held if isinstance(item, dict)]
+        previous = {"state": state_name,
+                    "steps": {step_id: step["state"] for step_id, step in batch["steps"].items()}}
+        batch["closure"] = {
+            "reason": "checkout_not_held", "checkout_id": retained, "previous": previous,
+            "observed": safe_result(observed),
+            "expected_version": journal.get("expected_version", plan["base_version"]),
+            "unpublished_steps": [step_id for step_id, step in batch["steps"].items()],
+            "unexecuted_groups": [other for other, item in journal["batches"].items()
+                                  if other != batch_id and item["state"] != "committed"],
+            "evidence": evidence}
+        batch["state"] = "closed"
+        batch.setdefault("resolutions", []).append(
+            {"step_id": "$batch", "disposition": "closed", "evidence": evidence})
+        journal.pop("error", None)
+        journal.pop("rejected_step", None)
+        journal["state"] = "closed"
+        store.record(doc)
         return {"success": True, **doc}

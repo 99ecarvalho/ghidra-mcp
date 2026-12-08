@@ -548,14 +548,14 @@ public class DataTypeService {
     /**
      * Create a new structure data type with specified fields
      */
-    @McpTool(path = "/create_struct", method = "POST", description = "Create a structure data type. Body fields must be a JSON array of objects; each object needs name and type, with optional offset. Example fields: [{\"name\":\"dwId\",\"type\":\"uint\",\"offset\":0},{\"name\":\"pNext\",\"type\":\"void *\",\"offset\":4}]. Type may be any resolvable Ghidra data type or existing struct name. Set replace_placeholder=true to delete a 1-byte demangler/placeholder type with the same name before creating. To change size of an existing struct in place, use resize_struct; for atomic delete+recreate, use recreate_struct (see docs/STRUCT_RESIZE_WORKFLOW.md).", category = "datatype")
+    @McpTool(path = "/create_struct", method = "POST", description = "Create a structure data type. Body fields must be a JSON array of objects; each object needs name and type, with optional offset. Example fields: [{\"name\":\"dwId\",\"type\":\"uint\",\"offset\":0},{\"name\":\"pNext\",\"type\":\"void *\",\"offset\":4}]. Type may be any resolvable Ghidra data type or existing struct name. Set replace_placeholder=true to replace a 1-byte placeholder with the same name: a 1-byte structure is replaced in place, a /Demangler stub is deleted and the canonical type created; any other kind of type is refused. To change size of an existing struct in place, use resize_struct; to replace its whole layout keeping its identity, use recreate_struct (see docs/STRUCT_RESIZE_WORKFLOW.md).", category = "datatype")
     public Response createStruct(
             @Param(value = "name", source = ParamSource.BODY,
                    description = "New structure type name, for example UnitAny or SkillTableEntry") String name,
             @Param(value = "fields", source = ParamSource.BODY, fieldsJson = true,
                    description = "JSON array of field objects. Required keys: name, type. Optional key: offset as a decimal byte offset. Alternate keys are accepted: field_name/fieldName, field_type/fieldType/data_type/dataType, field_offset/fieldOffset/off. Example: [{\"name\":\"dwId\",\"type\":\"uint\",\"offset\":0},{\"name\":\"pNext\",\"type\":\"void *\",\"offset\":4}]") String fieldsJson,
             @Param(value = "replace_placeholder", source = ParamSource.BODY, defaultValue = "false",
-                   description = "If true and a same-named type exists with size <= 1 byte (typical /Demangler stub), delete it first then create the struct.") boolean replacePlaceholder,
+                   description = "If true and a same-named type exists with size <= 1 byte (typical /Demangler stub): a structure is replaced in place, a /Demangler stub is deleted and the canonical type created, anything else is refused.") boolean replacePlaceholder,
             @Param(value = "program", description = "Target program name", defaultValue = "") String programName) {
         if (name == null || name.isEmpty()) {
             return rejected("name_required", "Structure name is required");
@@ -600,9 +600,20 @@ public class DataTypeService {
     }
 
     /**
-     * Create a structure in a single transaction. When {@code replace} is non-null it is removed in the
-     * same transaction, so a failed create never leaves the old type deleted. {@code minSize} (> 0) pads
-     * the new structure to at least that many bytes and is refused when it would clip defined fields.
+     * Create a structure in a single transaction, or replace an existing one without losing its identity.
+     *
+     * <p>When {@code replace} is a structure, its components are replaced <b>in place</b>
+     * ({@link Structure#replaceWith}): the type keeps its instance, universal ID, category and path, so every
+     * function, global, pointer and containing structure that uses it stays valid. Deleting and re-adding a
+     * type would turn all of those into {@code -BAD-}. A size-1 {@code /Demangler} placeholder is the one
+     * exception: it is a stub for a type that the demangler could not resolve, and the documented purpose of
+     * {@code replace_placeholder} is to delete it and create the canonical type. Any other kind of type
+     * (enum, typedef, union) is refused with {@code type_identity_would_be_lost}; {@code delete_data_type}
+     * is the explicit tool for removing it.
+     *
+     * <p>{@code minSize} (> 0) pads the new structure to at least that many bytes and is refused when it
+     * would clip defined fields. Everything is validated before the transaction starts, so a refusal never
+     * touches the database.
      */
     private Response createStructCore(Program program, String name, String fieldsJson,
                                       DataType replace, int minSize) {
@@ -618,6 +629,17 @@ public class DataTypeService {
         }
 
         DataTypeManager dtm = program.getDataTypeManager();
+
+        final boolean replaceInPlace = replace instanceof Structure && !isDemanglerPlaceholder(replace);
+        final boolean replaceByDeletion = replace != null && !replaceInPlace;
+        if (replaceByDeletion && !isDemanglerPlaceholder(replace)) {
+            return rejected("type_identity_would_be_lost", "'" + replace.getPathName() + "' is a "
+                    + replace.getClass().getSimpleName() + ", not a structure: replacing it would delete it"
+                    + " and turn every use of it into -BAD-. Nothing was changed. If deleting it is"
+                    + " intended, call delete_data_type first (it refuses a type that is in use).",
+                    "name", name, "existing_path", replace.getPathName(),
+                    "safe_tool", "delete_data_type");
+        }
 
         // Pre-resolve all field types before entering the transaction
         Map<FieldDefinition, DataType> resolvedTypes = new java.util.LinkedHashMap<>();
@@ -644,8 +666,38 @@ public class DataTypeService {
                 }
             }
         }
-        final int structInitSize = requiredSize;
-        final boolean hasOffsetsFinal = hasOffsets;
+
+        // Build and validate the new layout off-database; only then open the transaction.
+        final ghidra.program.model.data.StructureDataType struct;
+        try {
+            struct = new ghidra.program.model.data.StructureDataType(name, requiredSize);
+            for (Map.Entry<FieldDefinition, DataType> entry : resolvedTypes.entrySet()) {
+                FieldDefinition field = entry.getKey();
+                DataType fieldType = entry.getValue();
+
+                if (field.offset >= 0 && hasOffsets) {
+                    // Place field at explicit offset
+                    struct.replaceAtOffset(field.offset, fieldType,
+                        fieldType.getLength(), field.name, "");
+                } else {
+                    // Append to end
+                    struct.add(fieldType, fieldType.getLength(), field.name, "");
+                }
+            }
+
+            if (minSize > 0) {
+                String clipError = validateStructResize(struct, minSize, false);
+                if (clipError != null) {
+                    return rejected("size_clips_fields", clipError, "size", minSize);
+                }
+                if (struct.getLength() != minSize) {
+                    struct.setLength(minSize);
+                }
+            }
+        } catch (RuntimeException e) {
+            Msg.error(this, "Error creating structure", e);
+            return txError(e, "Error creating structure");
+        }
 
         // The mutation runs on the EDT (GUI) or under the global write lock
         // (headless); any exception rolls the whole transaction back.
@@ -653,48 +705,29 @@ public class DataTypeService {
             return threadingStrategy.executeWrite(program, "Create Structure: " + name, () -> {
                 String replacedPath = null;
                 int replacedSize = 0;
-                if (replace != null) {
-                    replacedPath = replace.getPathName();
-                    replacedSize = replace.getLength();
-                    if (!dtm.remove(replace, null)) {
-                        throw new TxRejection("replace_failed", "Could not remove existing type '"
-                                + replacedPath + "' (in use or locked); nothing was changed",
-                                "existing_path", replacedPath);
+                DataType createdStruct;
+                if (replaceInPlace) {
+                    Structure existing = (Structure) replace;
+                    replacedPath = existing.getPathName();
+                    replacedSize = existing.getLength();
+                    existing.replaceWith(struct);
+                    createdStruct = existing;
+                } else {
+                    if (replaceByDeletion) {
+                        replacedPath = replace.getPathName();
+                        replacedSize = replace.getLength();
+                        if (!dtm.remove(replace, null)) {
+                            throw new TxRejection("replace_failed", "Could not remove existing type '"
+                                    + replacedPath + "' (in use or locked); nothing was changed",
+                                    "existing_path", replacedPath);
+                        }
                     }
-                }
-
-                ghidra.program.model.data.StructureDataType struct =
-                    new ghidra.program.model.data.StructureDataType(name, structInitSize);
-
-                for (Map.Entry<FieldDefinition, DataType> entry : resolvedTypes.entrySet()) {
-                    FieldDefinition field = entry.getKey();
-                    DataType fieldType = entry.getValue();
-
-                    if (field.offset >= 0 && hasOffsetsFinal) {
-                        // Place field at explicit offset
-                        struct.replaceAtOffset(field.offset, fieldType,
-                            fieldType.getLength(), field.name, "");
-                    } else {
-                        // Append to end
-                        struct.add(fieldType, fieldType.getLength(), field.name, "");
+                    createdStruct = dtm.addDataType(struct, null);
+                    if (!name.equals(createdStruct.getName())) {
+                        throw new TxRejection("name_conflict", "Structure '" + name
+                                + "' conflicts with an existing type (would be created as '"
+                                + createdStruct.getName() + "'); nothing was changed", "name", name);
                     }
-                }
-
-                if (minSize > 0) {
-                    String clipError = validateStructResize(struct, minSize, false);
-                    if (clipError != null) {
-                        throw new TxRejection("size_clips_fields", clipError, "size", minSize);
-                    }
-                    if (struct.getLength() != minSize) {
-                        struct.setLength(minSize);
-                    }
-                }
-
-                DataType createdStruct = dtm.addDataType(struct, null);
-                if (!name.equals(createdStruct.getName())) {
-                    throw new TxRejection("name_conflict", "Structure '" + name
-                            + "' conflicts with an existing type (would be created as '"
-                            + createdStruct.getName() + "'); nothing was changed", "name", name);
                 }
 
                 Map<String, Object> extra = new LinkedHashMap<>();
@@ -705,9 +738,13 @@ public class DataTypeService {
                 if (replacedPath != null) {
                     extra.put("replaced_path", replacedPath);
                     extra.put("replaced_size", replacedSize);
+                    // true: same instance and universal ID, uses stay valid; false: a /Demangler stub was
+                    // deleted and the canonical type created, so uses of the stub no longer resolve.
+                    extra.put("identity_preserved", replaceInPlace);
                 }
                 Map<String, Object> out = JsonHelper.mapOf("success", true, "message",
-                        "Successfully created structure '" + name + "' with " + fields.size()
+                        (replaceInPlace ? "Replaced the layout of structure '" : "Successfully created structure '")
+                                + name + "' with " + fields.size()
                                 + " fields, total size: " + createdStruct.getLength() + " bytes");
                 out.putAll(extra);
                 return Response.ok(out);
@@ -1390,10 +1427,151 @@ public class DataTypeService {
         return deleteDataType(typeName, false, programName);
     }
 
+    // -----------------------------------------------------------------------
+    // Field placement inside existing layout (#1239)
+    // -----------------------------------------------------------------------
+
+    /**
+     * What {@link #placeStructField} changed besides adding the field: arrays that were split (their
+     * kept head and tail) and defined components that were replaced.
+     */
+    record Placement(List<Map<String, Object>> splitArrays, List<Map<String, Object>> replacedFields) {
+        Map<String, Object> toMap() {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("split_arrays", splitArrays);
+            out.put("replaced_fields", replacedFields);
+            return out;
+        }
+    }
+
+    private static Map<String, Object> describeComponent(int offset, int length, DataType type, String fieldName) {
+        return JsonHelper.mapOf("offset", offset, "length", length, "type", type.getName(),
+                "field_name", fieldName);
+    }
+
+    /** The undefined-filler pieces and explicit arrays that count as padding; everything else is a field. */
+    static boolean isUndefinedFiller(DataTypeComponent component) {
+        return component != null && component.getDataType() == DataType.DEFAULT;
+    }
+
+    /**
+     * Place {@code type} at {@code offset} of a non-packed structure, replacing only the bytes it covers.
+     *
+     * <p>Defined components the new field overlaps are treated as follows:
+     * <ul>
+     *   <li>an <b>array</b> (padding held as an explicit array field, or any array) that only partly
+     *       overlaps is split: the bytes before and after the new field stay as arrays of the same
+     *       element type (a single element when only one fits). The head keeps the array's field name and
+     *       comment. When the leftovers are not a whole number of elements they stay undefined;</li>
+     *   <li>the component that starts exactly at {@code offset} is replaced; when it is not an array, what
+     *       it covered beyond the new field stays undefined;</li>
+     *   <li>any other component that is fully covered, or that is only partly covered and is not an array,
+     *       is <b>not</b> touched: the request is refused with {@code field_overlap} naming it, because the
+     *       caller asked to place one field, not to delete another (use {@code remove_struct_field} first).</li>
+     * </ul>
+     * Undefined bytes are simply taken. A field that ends past the structure grows it. Nothing is changed
+     * when the request is refused. Packed structures have no byte offsets to place at and use Ghidra's own
+     * {@code replaceAtOffset}.
+     *
+     * @throws TxRejection {@code field_overlap} or {@code invalid_field_length}
+     */
+    static Placement placeStructField(Structure struct, int offset, DataType type, int length,
+                                      String fieldName, String comment) {
+        List<Map<String, Object>> splitArrays = new ArrayList<>();
+        List<Map<String, Object>> replacedFields = new ArrayList<>();
+        if (length <= 0) {
+            throw new TxRejection("invalid_field_length", "Type '" + type.getName()
+                    + "' has no fixed size (" + length + "); it cannot be placed at an offset",
+                    "type_name", type.getName());
+        }
+        if (offset < 0) {
+            throw new TxRejection("invalid_offset", "Offset must not be negative", "offset", offset);
+        }
+        if (struct.isPackingEnabled()) {
+            struct.replaceAtOffset(offset, type, length, fieldName, comment);
+            return new Placement(splitArrays, replacedFields);
+        }
+
+        final int end = offset + length;
+        // What each overlapped component leaves behind, captured before anything changes.
+        record Overlap(int start, int end, DataType type, String name, String comment, boolean replaced) { }
+        List<Overlap> overlaps = new ArrayList<>();
+        for (DataTypeComponent component : struct.getDefinedComponents()) {
+            int cs = component.getOffset();
+            int ce = cs + component.getLength();
+            if (component.getLength() <= 0 || ce <= offset || cs >= end) {
+                continue;
+            }
+            boolean array = component.getDataType() instanceof ghidra.program.model.data.Array
+                    && !component.isBitFieldComponent();
+            boolean covered = cs >= offset && ce <= end;
+            boolean startsHere = cs == offset;
+            if (!startsHere && (!array || covered)) {
+                throw new TxRejection("field_overlap", "A field of " + length + " byte(s) at offset "
+                        + offset + " would overwrite " + (covered ? "all" : "part") + " of '"
+                        + component.getFieldName() + "' (" + component.getDataType().getName() + ", offset "
+                        + cs + ", " + component.getLength() + " byte(s)). Nothing was changed. Place the field"
+                        + " in undefined bytes or padding, or remove that field first with remove_struct_field.",
+                        "offset", offset, "length", length,
+                        "conflicting_field", describeComponent(cs, component.getLength(),
+                                component.getDataType(), component.getFieldName()));
+            }
+            overlaps.add(new Overlap(cs, ce, component.getDataType(), component.getFieldName(),
+                    component.getComment(), startsHere));
+        }
+
+        if (end > struct.getLength()) {
+            struct.growStructure(end - struct.getLength());
+        }
+        for (Overlap overlap : overlaps) {
+            struct.clearAtOffset(overlap.start());
+        }
+        struct.replaceAtOffset(offset, type, length, fieldName, comment);
+
+        for (Overlap overlap : overlaps) {
+            if (!(overlap.type() instanceof ghidra.program.model.data.Array array)) {
+                replacedFields.add(describeComponent(overlap.start(), overlap.end() - overlap.start(),
+                        overlap.type(), overlap.name()));
+                continue;
+            }
+            int elementLength = array.getElementLength();
+            List<Map<String, Object>> kept = new ArrayList<>();
+            int headLength = Math.max(0, offset - overlap.start());
+            int tailLength = Math.max(0, overlap.end() - end);
+            if (headLength > 0 && elementLength > 0 && headLength % elementLength == 0) {
+                DataType head = placeArrayPiece(struct, overlap.start(), array.getDataType(), elementLength,
+                        headLength / elementLength, overlap.name(), overlap.comment());
+                kept.add(describeComponent(overlap.start(), headLength, head, overlap.name()));
+            }
+            if (tailLength > 0 && elementLength > 0 && tailLength % elementLength == 0) {
+                DataType tail = placeArrayPiece(struct, end, array.getDataType(), elementLength,
+                        tailLength / elementLength, null, null);
+                kept.add(describeComponent(end, tailLength, tail, null));
+            }
+            Map<String, Object> entry = describeComponent(overlap.start(), overlap.end() - overlap.start(),
+                    overlap.type(), overlap.name());
+            entry.put("kept", kept);
+            if (headLength == 0 && tailLength == 0) {
+                replacedFields.add(entry);
+            } else {
+                splitArrays.add(entry);
+            }
+        }
+        return new Placement(splitArrays, replacedFields);
+    }
+
+    private static DataType placeArrayPiece(Structure struct, int offset, DataType element, int elementLength,
+                                            int count, String name, String comment) {
+        DataType piece = count == 1 ? element
+                : new ghidra.program.model.data.ArrayDataType(element, count, elementLength);
+        struct.replaceAtOffset(offset, piece, count * elementLength, name, comment);
+        return piece;
+    }
+
     /**
      * Modify a field in an existing structure
      */
-    @McpTool(path = "/modify_struct_field", method = "POST", description = "Modify a field in a structure. Fields can be identified by name or by offset (for unnamed fields). For layout size changes (grow/shrink padding), use resize_struct instead of manual delete+create.", category = "datatype")
+    @McpTool(path = "/modify_struct_field", method = "POST", description = "Modify a field in a structure. Fields can be identified by name or by offset (for unnamed fields); offset:N inside undefined bytes or an explicit padding array places the new type at N. A new type replaces only the bytes it covers (the rest of a padding array stays as arrays, other fields and the type identity are untouched; a cut into another non-array field is refused with field_overlap). For layout size changes (grow/shrink padding), use resize_struct instead of manual delete+create.", category = "datatype")
     public Response modifyStructField(
             @Param(value = "struct_name", source = ParamSource.BODY) String structName,
             @Param(value = "field_name", source = ParamSource.BODY, defaultValue = "",
@@ -1431,6 +1609,7 @@ public class DataTypeService {
 
                 Structure struct = (Structure) dataType;
                 DataTypeComponent targetComponent = null;
+                int requestedOffset = -1;
 
                 // Support offset-based lookup: "offset:16" or "offset:0x10"
                 if (fieldName != null && fieldName.startsWith("offset:")) {
@@ -1444,7 +1623,10 @@ public class DataTypeService {
                         return rejected("invalid_offset", "Invalid offset format: " + fieldName
                                 + ". Use 'offset:16' or 'offset:0x10'", "field_name", fieldName);
                     }
-                    targetComponent = struct.getComponentAt(targetOffset);
+                    // The component CONTAINING the offset: getComponentAt answers null for an offset that
+                    // is inside an array (explicit padding), where the caller means "this byte".
+                    targetComponent = struct.getComponentContaining(targetOffset);
+                    requestedOffset = targetOffset;
                     if (targetComponent == null) {
                         return rejected("field_not_found", "No field at offset " + targetOffset
                                 + " in structure '" + structName + "'",
@@ -1475,21 +1657,49 @@ public class DataTypeService {
                         return rejected("unknown_type", "New data type not found: " + newType,
                                 "type_name", newType);
                     }
+                }
+
+                Placement placement = null;
+                if (changeType && (targetComponent.isBitFieldComponent() || struct.isPackingEnabled())) {
+                    // Offsets do not address bit-fields or packed members: keep Ghidra's ordinal replace.
                     struct.replace(targetComponent.getOrdinal(), newDataType, newDataType.getLength());
+                    if (changeName) {
+                        targetComponent = struct.getComponent(targetComponent.getOrdinal()); // Refresh component
+                        targetComponent.setFieldName(NamingConventions.applyStructFieldNamingPolicy(
+                                newName, targetComponent.getDataType().getName()));
+                    }
+                } else if (changeType) {
+                    // Replace only the bytes the new type covers. A "offset:N" inside padding (an array, or
+                    // undefined bytes) places the type at N; otherwise the component is replaced where it starts.
+                    boolean inPadding = requestedOffset >= 0 && (isUndefinedFiller(targetComponent)
+                            || targetComponent.getDataType() instanceof Array);
+                    int placeOffset = inPadding ? requestedOffset : targetComponent.getOffset();
+                    boolean sameStart = placeOffset == targetComponent.getOffset();
+                    String placedName = sameStart ? targetComponent.getFieldName() : null;
+                    String placedComment = sameStart ? targetComponent.getComment() : null;
+                    if (changeName) {
+                        placedName = NamingConventions.applyStructFieldNamingPolicy(newName, newDataType.getName());
+                    }
+                    try {
+                        placement = placeStructField(struct, placeOffset, newDataType,
+                                newDataType.getLength(), placedName, placedComment);
+                    } catch (TxRejection refusal) {
+                        return rejected(refusal.code, refusal.getMessage(), refusal.extra);
+                    }
+                } else if (changeName) {
+                    // Rename only: the containing component keeps its type and bytes.
+                    targetComponent.setFieldName(NamingConventions.applyStructFieldNamingPolicy(
+                            newName, targetComponent.getDataType().getName()));
                 }
 
-                // If new name is specified, apply the configured field naming policy.
-                // An exception here rolls back the type change as well.
-                if (changeName) {
-                    targetComponent = struct.getComponent(targetComponent.getOrdinal()); // Refresh component
-                    String fieldTypeName = targetComponent.getDataType().getName();
-                    String fixedName = NamingConventions.applyStructFieldNamingPolicy(newName, fieldTypeName);
-                    targetComponent.setFieldName(fixedName);
-                }
-
-                return written("Successfully modified field '" + fieldName + "' in structure '" + structName + "'",
+                Map<String, Object> out = JsonHelper.mapOf("success", true, "message",
+                        "Successfully modified field '" + fieldName + "' in structure '" + structName + "'",
                         "struct_name", structName, "field_name", fieldName,
                         "new_type", changeType ? newType : null, "new_name", changeName ? newName : null);
+                if (placement != null) {
+                    out.putAll(placement.toMap());
+                }
+                return Response.ok(out);
             });
         } catch (Exception e) {
             return txError(e, "Error modifying struct field");
@@ -1652,11 +1862,10 @@ public class DataTypeService {
     }
 
     /**
-     * Replace a structure: remove placeholder or existing type (when allowed), then create with fields.
-     * Not a single transaction; the delete and create are committed separately.
+     * Replace a structure's layout from a fields array, keeping the type identity of an existing structure.
      */
     @McpTool(path = "/recreate_struct", method = "POST",
-            description = "Replace a structure in one step: optionally remove an existing same-named type, then create with fields JSON (same shape as create_struct). Use when resize_struct cannot apply or you are rebuilding layout from get_struct_layout export. Set force=true to delete a non-stub type that is not referenced.",
+            description = "Replace a structure's layout in one step from a fields JSON (same shape as create_struct). An existing structure keeps its identity: its components are replaced in place (same type instance, ID and path), so every function, global, pointer and containing structure that uses it stays valid; force=true is required to replace a full-sized one. A size-1 /Demangler placeholder is deleted and the canonical type created (identity_preserved=false in the response). A same-named type that is not a structure is refused with type_identity_would_be_lost (delete_data_type removes it explicitly). Use when resize_struct or add_struct_field cannot apply or you are rebuilding the layout from a get_struct_layout export.",
             category = "datatype")
     public Response recreateStruct(
             @Param(value = "name", source = ParamSource.BODY) String name,
@@ -1666,7 +1875,7 @@ public class DataTypeService {
             @Param(value = "replace_placeholder", source = ParamSource.BODY, defaultValue = "true",
                    description = "Delete a 1-byte placeholder/Demangler stub before recreate (default true).") boolean replacePlaceholder,
             @Param(value = "force", source = ParamSource.BODY, defaultValue = "false",
-                   description = "Delete an existing full-sized struct before recreate (fails if referenced).") boolean force,
+                   description = "Required to replace the layout of an existing full-sized structure (done in place; the type keeps its identity).") boolean force,
             @Param(value = "program", defaultValue = "") String programName) {
 
         if (name == null || name.isEmpty()) {
@@ -1878,7 +2087,7 @@ public class DataTypeService {
     /**
      * Add a new field to an existing structure
      */
-    @McpTool(path = "/add_struct_field", method = "POST", description = "Add a field to a structure", category = "datatype")
+    @McpTool(path = "/add_struct_field", method = "POST", description = "Add a field to a structure: appended when offset is omitted, otherwise placed at that byte offset. Only the bytes the field covers change: undefined bytes and padding held as an explicit array field are split (the remaining padding stays as arrays of the same element type at the right offsets), other fields, offsets, names and the type identity are untouched. A field that would cut into another non-array field is refused with field_overlap; the response lists split_arrays and replaced_fields.", category = "datatype")
     public Response addStructField(
             @Param(value = "struct_name", source = ParamSource.BODY) String structName,
             @Param(value = "field_name", source = ParamSource.BODY) String fieldName,
@@ -1922,26 +2131,31 @@ public class DataTypeService {
                             "type_name", fieldType);
                 }
 
+                Placement placement = null;
                 if (offset >= 0) {
-                    // Overlay at specific offset (replace undefined padding, do NOT shift fields)
-                    if (offset < struct.getLength()) {
-                        struct.replaceAtOffset(offset, newFieldType, newFieldType.getLength(), finalFieldName, null);
-                    } else {
-                        // At or beyond current struct size — grow to fit, then place
-                        int needed = offset + newFieldType.getLength() - struct.getLength();
-                        if (needed > 0) {
-                            struct.growStructure(needed);
-                        }
-                        struct.replaceAtOffset(offset, newFieldType, newFieldType.getLength(), finalFieldName, null);
+                    // Overlay at a specific offset: only the bytes the field covers change, padding that
+                    // is an explicit array keeps the rest of its bytes, other fields are never shifted or
+                    // replaced (placeStructField refuses with field_overlap), and the type keeps its identity.
+                    try {
+                        placement = placeStructField(struct, offset, newFieldType,
+                                newFieldType.getLength(), finalFieldName, null);
+                    } catch (TxRejection refusal) {
+                        // Refused before anything was changed: answer normally instead of rolling back.
+                        return rejected(refusal.code, refusal.getMessage(), refusal.extra);
                     }
                 } else {
                     // Add at end
                     struct.add(newFieldType, finalFieldName, null);
                 }
 
-                return written("Successfully added field '" + finalFieldName + "' to structure '" + structName + "'",
+                Map<String, Object> out = JsonHelper.mapOf("success", true, "message",
+                        "Successfully added field '" + finalFieldName + "' to structure '" + structName + "'",
                         "struct_name", structName, "field_name", finalFieldName, "field_type", fieldType,
                         "offset", offset, "size", struct.getLength());
+                if (placement != null) {
+                    out.putAll(placement.toMap());
+                }
+                return Response.ok(out);
             });
         } catch (Exception e) {
             return txError(e, "Error adding struct field");

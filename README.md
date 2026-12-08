@@ -619,7 +619,7 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 <!-- BEGIN GENERATED API REFERENCE (tools/gen_readme_api_reference.py) -->
 
-280 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
+282 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
 
 ### Program & Session Management
 
@@ -666,7 +666,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 
 - `archive_project` - Archive the currently open project to a Ghidra-native .gar file
 - `begin_write_batch` - Acquire this MCP process's write lease
-- `checkin_program` - Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state; refuses a checkout with no saved change (`no_changes_since_checkout`) instead of creating an empty version
+- `checkin_program` - Check an exact program path in to the current server-bound project, safely saving pending edits and reporting observed version and checkout state
 - `checkpoint_write_batch` - Durably save changed, safely-owned programs without checking in
 - `close_project` - Close the currently open project
 - `create_project` - Create a new Ghidra project
@@ -752,6 +752,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `list_class_members` - List the member functions of a C++ class
 - `list_function_tags` - List all program-wide function tag definitions with their use counts
 - `remove_function_tag` - Detach one or more tags from a function
+- `repair_function_boundaries` - Atomically create, delete or reshape functions after verifying their exact expected address ranges
 - `search_functions_by_tag` - List all functions that have a specified tag attached
 - `set_decompiler_variable_type` - Set a decompiler (high-level) variable or parameter type by name
 - `set_function_no_return` - Set no-return attribute
@@ -770,7 +771,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 
 ### Data Types & Structures
 
-- `add_struct_field` - Add struct field
+- `add_struct_field` - Add a field to a structure: appended when offset is omitted, otherwise placed at that byte offset
 - `analyze_global_completeness` - Score a global variable's documentation completeness on a budgeted 0-100 scale — the data-address analog of analyze_function_completeness
 - `apply_data_type` - Apply data type
 - `audit_global` - Audit a global variable's documentation state
@@ -792,10 +793,10 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `import_data_types` - Import data types from GDT
 - `list_data_type_categories` - List data type categories
 - `list_data_types` - List data types
-- `modify_struct_field` - Modify struct field
+- `modify_struct_field` - Modify a field in a structure
 - `modify_struct_field_type` - Set a structure field's type by name or offset (offset:N)
 - `move_data_type_to_category` - Move data type to category
-- `recreate_struct` - Replace a structure in one step: optionally remove an existing same-named type, then create with fields JSON (same shape as create_struct)
+- `recreate_struct` - Replace a structure's layout in one step from a fields JSON (same shape as create_struct)
 - `remove_struct_field` - Remove struct field
 - `rename_data_type` - Rename a data type (struct, union, enum, typedef) in place, preserving existing applications of it
 - `resize_struct` - Grow or shrink an existing structure by total byte size
@@ -935,7 +936,7 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `server_repository_files` - List files in a server repository folder
 - `server_version_control_checkin` - Check in a version-controlled file; in headless mode uses the current server-bound project's exact path and any supplied repo must match
 - `server_version_control_checkout` - Check out a version-controlled file; headless mode takes an exclusive local DomainFile checkout in the current server-bound project, and any supplied repo must match
-- `server_version_control_release_orphaned_checkout` - Terminate a server checkout of the authenticated user and this project that the local project does not record (code orphaned_server_checkout); the bridge tool is `release_orphaned_checkout(path, checkout_id, write_token)`
+- `server_version_control_release_orphaned_checkout` - Terminate a server checkout of the authenticated user and this project that the local project does not record (code orphaned_server_checkout)
 - `server_version_control_undo_checkout` - Undo a file checkout; keep defaults to true to preserve saved local work, false intentionally discards it
 - `server_version_history` - Get version history for a file
 
@@ -972,13 +973,17 @@ Defined in the Python bridge itself (instance discovery, tool-group management);
 
 - `apply_write_plan` - apply_write_plan
 - `check_tools` - Report which tools are currently registered and callable
+- `checkout_program` - checkout_program
+- `close_write_plan_batch` - close_write_plan_batch
 - `connect_instance` - Connect the bridge to a specific Ghidra instance
 - `get_write_plan` - get_write_plan
 - `import_file` - Import a binary from disk into the current project and open it
 - `list_instances` - Discover running Ghidra MCP instances (UDS + TCP port scan)
 - `list_tool_groups` - List tool groups and their load state
 - `load_tool_group` - Register a tool group's dynamic tools with the MCP client
+- `release_orphaned_checkout` - release_orphaned_checkout
 - `resolve_write_plan_step` - resolve_write_plan_step
+- `revise_write_plan_step` - revise_write_plan_step
 - `save_write_plan` - save_write_plan
 - `search_tools` - Search the full tool catalog by keyword
 - `unload_tool_group` - Unregister a tool group's dynamic tools
@@ -1388,6 +1393,13 @@ For long LLM sessions, separate research from application:
    the observed checkout/version and checkpoint ID, and the evidence for the change.
    Resume via `apply_write_plan(recover=true)`; it does not silently rebase or replay
    the checkpointed prefix.
+6. A group can stay `checked_out` after its checkout was undone or released outside the
+   plan; `resolve_write_plan_step` has nothing to resolve then. `close_write_plan_batch`
+   re-reads the server and, when the file identity matches, no server checkout carries the
+   group's checkout id and the file has no native work, records the observed state with
+   your review and the checkout id and marks the group and the plan `closed`. It never
+   takes a lease, checks out, undoes or writes, never replays, and a closed plan is not
+   applied again: save a new plan on the current version for any remaining work.
 
 For function topology, a plan can create or delete an individual function at its entry
 or use `repair_function_boundaries` to split or join related bodies in one transaction.
