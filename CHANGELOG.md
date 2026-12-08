@@ -123,6 +123,32 @@ Complete version history for the Ghidra MCP Server project.
   keep a short retry delay so a long outage does not delay recovery.
   Health stays unavailable while the repository cannot be reached.
 
+- A read of a clean published Program whose repository handle is dead (Ghidra Server
+  disposed it with "Not listening (may be sleeping)!", or restarted) now reopens it at the
+  same revision and answers once with the normal result, for every read route. Before,
+  only `/get_xrefs_to`, `/get_bulk_xrefs`, `/list_functions` and `/list_functions_enhanced`
+  did; the others failed with `java.rmi.NoSuchObjectException` (HTTP 503 `stale_program_handle`
+  or an `error` text) until one of those four was called. The MCP follows the repository
+  session through the SDK's connection notifications, so a Program opened in an earlier
+  session is reopened before the read runs; a read that still hits a dead remote object
+  (the typed failure, or its text in an error or listing) reopens and replays once. A
+  Program with unsaved changes, an owned checkout, pending local work, a running operation,
+  another file under its path, or an unreachable repository is never reopened: the read
+  answers HTTP 503 `stale_program_handle` with `recoverable: false`, `reason` and the
+  `recovery` step. Concurrent reads wait for one reopen instead of failing with
+  "being reopened". `/health` reports `repository_session` (`connected`, `lost`),
+  `repository_session_losses`, `stale_program_handles`, `stale_programs` and
+  `stale_program_recoveries`, and is `unavailable` as soon as the SDK drops the session,
+  not only when the last sample expires. After a server restart the MCP rebuilds the
+  repository connection itself once the server answers; no MCP restart is needed.
+- Published read-only Programs with no unsaved change and no checkout are no longer
+  reported as transient pending work, so they need no `recover=true` lease and are not
+  snapshotted by the checkpoint before a lifecycle call; neither step needs the repository
+  any more. Before, with the repository unreachable, a clean reader made
+  `begin_write_batch` answer `write_batch_recovery_required` and
+  `begin_write_batch recover=true` plus a lifecycle call fail with
+  `checkpoint_before_lifecycle_failed`, leaving no way to read without restarting the MCP.
+  Dirty work stays protected as before.
 - Durable-plan write endpoints, including function prototypes and datatype
   writes, return JSON objects with explicit success or failure and diagnostic
   messages. An unconfirmed or partial write still requires review before

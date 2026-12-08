@@ -42,6 +42,8 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         cls.route = StalledRoute()
         cls.temporary = tempfile.TemporaryDirectory(prefix="ghidra-mcp-shared-", dir=os.environ.get("TKE_SCRATCH"))
         cls.root = Path(cls.temporary.name)
+        cls.control = cls.root / "server-control"
+        cls.control.mkdir()
         self.addCleanup(cls.cleanup)
         self.addCleanup(cls.route.reset)
         cls.passwords = {role: secrets.token_hex(24) for role in ("admin", "a", "b", "reader")}
@@ -60,8 +62,9 @@ class TestSharedProjectVersionControl(unittest.TestCase):
 
     @classmethod
     def start_repository(cls):
-        cls.start("server", "ghidra.server.remote.GhidraServer", "-a0", "-u", "-e0", "-ip", "127.0.0.1",
-                  "-i", "127.0.0.1", "-p18100", str(cls.root / "repositories"))
+        # The stock GhidraServer, plus a control directory that makes it dispose a client's handle on request.
+        cls.start("server", "com.xebyte.fixtures.DisposingGhidraServer", str(cls.control), "-a0", "-u", "-e0",
+                  "-ip", "127.0.0.1", "-i", "127.0.0.1", "-p18100", str(cls.root / "repositories"))
         cls.wait_for(lambda: "Registered Ghidra Server" in (cls.root / "server.log").read_text(),
                      "repository RMI registration")
 
@@ -673,6 +676,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         status, health = self.call_response("a", "/health")
         self.assertEqual((status, health["status"], health["repository_status"]),
                          (200, "healthy", "connected"))
+        self.load("a", "/Alpha")  # a published revision whose pages are read on demand
         self.ok(self.checkout("a", "/Beta"))
         self.load("a", "/Beta")
         result = self.call("a", "/rename_function_by_address", {
@@ -733,24 +737,24 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.processes["b"].terminate()
         self.processes["b"].wait(timeout=15)
         self.start_client("b")
-        self.assertIsNone(client.poll())
-        status, health = self.call_response("a", "/health")
-        self.assertEqual((status, health["status"]), (503, "unavailable"))
-        self.denied(self.call("a", "/get_program_version_control_status", path="/Beta"))
-        self.denied(self.checkout("b", "/Beta"))
-
-        # The probe does not reopen projects, revoke checkouts or discard local data.
-        client.terminate()
-        client.wait(timeout=15)
-        self.start_client("a", acquire=False)
+        # Nobody restarts this MCP: once the server answers again it rebuilds its own repository
+        # connection, and health reports the connection only after that.
+        self.wait_for(lambda: self.call_response("a", "/health")[0] == 200,
+                      "health recovers by itself after the server is back")
         status, health = self.call_response("a", "/health")
         self.assertEqual((status, health["status"], health["repository_status"]),
                          (200, "healthy", "connected"))
+        self.assertIsNone(client.poll())
+        self.denied(self.checkout("b", "/Beta"))
+        # The published revision opened before the restart reads again: its remote handle died with the server.
+        self.read_alpha("/decompile_function", address="1000")
+        self.read_alpha("/get_function_callers", address="1000")
+        self.assertGreaterEqual(self.call("a", "/health")["repository_session_losses"], 1)
+
+        # The rebuilt connection does not reopen projects, revoke checkouts or discard local data.
         restored = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
         self.assertEqual(restored["checkout_id"], local["checkout_id"])
         self.assertEqual(restored["server_version"], original["server_version"])
-        self.acquire_batch("a", recover=True)
-        self.load("a", "/Beta")
         self.assertIn("GetSavedThroughDisconnect", self.name("a", "Beta"))
         self.ok(self.call("a", "/server/version_control/undo_checkout", {"path": "/Beta", "keep": False}))
 
@@ -760,6 +764,146 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         status, health = self.call_response("b", "/health")
         self.assertEqual((status, health["status"], health["repository_status"]),
                          (200, "healthy", "not_applicable"))
+
+    # --- A repository handle that is gone: the server disposed it, or the server restarted ----------------
+
+    def dispose_handle(self, role="a"):
+        """The server disposes this client's repository handle with its own check (log: "Not listening")."""
+        user = "fixture_" + role
+        marker = self.control / ("disposed-" + user)
+        marker.unlink(missing_ok=True)
+        (self.control / ("dispose-" + user)).write_text("")
+        self.wait_for(marker.exists, "the server disposes the handle")
+        self.assertGreaterEqual(int(marker.read_text()), 1)
+
+    def health_of(self, role="a"):
+        return self.call(role, "/health")
+
+    def wait_for_stale(self, count, role="a"):
+        self.wait_for(lambda: self.health_of(role)["stale_program_handles"] == count,
+                      "health reports %d stale program handle(s)" % count)
+
+    def read_alpha(self, endpoint, **query):
+        return self.read_alpha_of("Alpha", endpoint, **query)
+
+    def read_alpha_of(self, name, endpoint, **query):
+        status, reply = self.call_response("a", endpoint, program=name, **query)
+        self.assertEqual(status, 200, (endpoint, reply))
+        text = json.dumps(reply)
+        self.assertNotIn("no such object", text, (endpoint, reply))
+        self.assertNotIn("stale_program_handle", text, (endpoint, reply))
+        self.assertFalse(isinstance(reply, dict) and reply.get("error"), (endpoint, reply))
+        return text
+
+    def wait_for_rebuilt_session(self, role="a"):
+        """The server disposed the handle; wait until this client is connected again (the rebuild itself)."""
+        time.sleep(3)  # the dispatcher notices within a second; the probe then reconnects
+        self.wait_for(lambda: self.health_of(role)["repository_status"] == "connected", "the session is rebuilt")
+
+    def test_a_handle_disposed_by_the_server_is_rebuilt_and_any_read_of_a_clean_program_recovers(self):
+        self.load("a", "/Alpha")  # a published revision read page by page: nothing is cached yet
+        self.dispose_handle()
+        self.wait_for_rebuilt_session()
+        # None of these reads is among the four that were replayed before; the first answers, once, normally.
+        self.assertIn("GetInitialValue", self.read_alpha("/decompile_function", address="1000"))
+        self.assertIn("GetInitialValue", self.read_alpha("/get_function_by_address", address="1000"))
+        self.assertIn("GetInitialValue", self.read_alpha("/search_functions", name_pattern="Initial"))
+        self.read_alpha("/disassemble_function", address="1000")
+        self.read_alpha("/get_function_callers", address="1000")
+
+        # Then what health says about it: the lost session, one reopening, nothing left stale.
+        after = self.health_of()
+        self.assertGreaterEqual(after["repository_session_losses"], 1, after)
+        self.assertEqual((after["repository_session"], after["stale_program_handles"],
+                          after["stale_program_recoveries"]), ("connected", 0, 1), after)
+
+        # Again, now with the stale program reported before any read touches it, and a different first read.
+        self.dispose_handle()
+        self.wait_for_stale(1)
+        health = self.health_of()
+        self.assertEqual([item["path"] for item in health["stale_programs"]], ["/Alpha"], health)
+        self.assertIn("GetInitialValue", self.read_alpha("/search_functions", name_pattern="Initial"))
+        self.assertIn("GetInitialValue", self.read_alpha("/search_functions", name_pattern="Initial"))
+        self.assertEqual(self.health_of()["stale_program_recoveries"], 2)
+
+    def test_concurrent_reads_of_a_stale_program_reopen_it_once(self):
+        self.load("a", "/Alpha")
+        self.dispose_handle()
+        self.wait_for_rebuilt_session()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            replies = [pool.submit(self.call_response, "a", endpoint, program="Alpha", **query)
+                       for endpoint, query in (("/decompile_function", {"address": "1000"}),
+                                               ("/disassemble_function", {"address": "1000"}),
+                                               ("/get_function_by_address", {"address": "1000"}),
+                                               ("/search_functions", {"name_pattern": "Initial"}),
+                                               ("/list_functions", {}),
+                                               ("/get_function_callers", {"address": "1000"}))]
+            results = [reply.result(timeout=60) for reply in replies]
+        for status, reply in results:
+            self.assertEqual(status, 200, results)
+            self.assertNotIn("stale_program_handle", json.dumps(reply), results)
+            self.assertNotIn("no such object", json.dumps(reply), results)
+            self.assertFalse(isinstance(reply, dict) and reply.get("error"), results)
+        self.assertEqual(self.health_of()["stale_program_recoveries"], 1)
+
+    def test_programs_recover_by_themselves_after_a_server_restart(self):
+        self.load("a", "/Alpha")
+        self.load("a", "/Gamma")
+        server = self.processes.pop("server")
+        server.terminate()
+        server.wait(timeout=15)
+        try:
+            self.wait_for(lambda: self.call_response("a", "/health")[0] == 503, "health reports the lost server")
+            time.sleep(2)
+            # While the server is away the read is refused (asserted below, once the outcome is known).
+            status_down, refused = self.call_response("a", "/get_function_by_address", address="1000",
+                                                      program="Alpha")
+        finally:
+            self.start_repository()
+        self.wait_for(lambda: self.call_response("a", "/health")[0] == 200, "health recovers without an MCP restart")
+        # The reads that failed with a dead remote object now answer, for programs nobody reopened by hand.
+        for name in ("Alpha", "Gamma"):
+            self.assertIn("GetInitialValue", self.read_alpha_of(name, "/decompile_function", address="1000"))
+            self.read_alpha_of(name, "/search_functions", name_pattern="Initial")
+        self.assertIsNone(self.processes["a"].poll())
+
+        # What the refusal and health said meanwhile and afterwards.
+        self.assertEqual(status_down, 503, refused)
+        self.assertEqual(refused["code"], "stale_program_handle", refused)
+        self.assertEqual(refused.get("reason"), "repository_unreachable", refused)
+        self.assertIs(refused.get("recoverable"), False, refused)
+        self.assertIn("repeat the read", refused.get("recovery", ""), refused)
+        after = self.health_of()
+        self.assertEqual((after["stale_program_handles"], after["stale_program_recoveries"]), (0, 2), after)
+        self.assertEqual((after["repository_status"], after["repository_session"]), ("connected", "connected"))
+        self.assertGreaterEqual(after["repository_session_losses"], 1, after)
+
+    def test_clean_pending_work_neither_blocks_reads_nor_needs_the_repository(self):
+        """TKE #1243: transient pending work that is clean must not need a write token or the repository."""
+        self.load("a", "/Alpha")
+        self.load("a", "/Gamma")
+        self.ok(self.call("a", "/end_write_batch", {"write_token": self.tokens["a"]}))
+        self.tokens["a"] = ""
+        server = self.processes.pop("server")
+        server.terminate()
+        server.wait(timeout=15)
+        try:
+            self.wait_for(lambda: self.call_response("a", "/health")[0] == 503, "health reports the lost server")
+            # Two published revisions, nothing changed, nothing checked out: no work to adopt.
+            status = self.ok(self.call("a", "/get_write_batch_status", write_token=""))
+            self.assertEqual(status["pending_work"], [], status)
+            self.assertIs(status["recovery_required"], False, status)
+            # So a lease needs no recover=true, and with it the Programs open and close without the repository.
+            self.acquire_batch("a")
+            closed = self.call("a", "/close_program", {"name": "Gamma"})
+            self.assertTrue(closed.get("success") or closed.get("status") == "success", closed)
+            self.assertNotIn("checkpoint_before_lifecycle_failed", json.dumps(closed))
+            self.assertEqual(self.call("a", "/get_write_batch_status")["pending_work"], [])
+        finally:
+            self.start_repository()
+        self.wait_for(lambda: self.call_response("a", "/health")[0] == 200, "health recovers without an MCP restart")
+        self.assertIn("GetInitialValue", json.dumps(self.call("a", "/get_function_by_address", address="1000",
+                                                             program="Alpha")))
 
     def orphan(self, role, path, project_role="a"):
         """Take a server checkout as `role` for `project_role`'s project location and keep no local record."""

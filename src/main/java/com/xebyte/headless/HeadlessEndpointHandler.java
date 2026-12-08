@@ -144,6 +144,9 @@ public class HeadlessEndpointHandler {
         result.put("status", repository == HeadlessProgramProvider.RepositoryHealth.UNAVAILABLE
             ? "unavailable" : "healthy");
         result.put("repository_status", repository.name().toLowerCase(Locale.ROOT));
+        if (programProvider instanceof HeadlessProgramProvider provider) {
+            result.putAll(provider.repositorySessionReport());
+        }
         result.put("struct_field_auto_fix", NamingPolicy.getInstance().shouldAutoFixStructFieldPrefixes());
         result.put("version", VERSION);
         Program program = getProgram(null);
