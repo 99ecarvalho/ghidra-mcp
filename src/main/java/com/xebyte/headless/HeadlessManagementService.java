@@ -458,8 +458,29 @@ public class HeadlessManagementService {
     // Server status
     // ========================================================================
 
-    @McpTool(path = "/server/status", description = "Check headless server connection status", category = "headless")
+    @McpTool(path = "/server/status",
+            description = "Check whether this server is connected to the Ghidra Server. `connected` is the "
+                + "repository session of the open shared project (the same state as /health "
+                + "`repository_session`), i.e. the connection every read and check-in uses; `source` is "
+                + "`project_repository`. Without an open shared project it falls back to the optional "
+                + "management connection opened by /server/connect (`source`: `management`). The management "
+                + "connection is always reported on its own under `management_connection`.",
+            category = "headless")
     public Response serverStatus() {
-        return Response.text(serverManager.getStatus());
+        // Same single sample /health uses: cached by the repository probe, no network call here.
+        return Response.ok(serverStatusReport(programProvider.repositoryHealth(), serverManager.managementConnection()));
+    }
+
+    static Map<String, Object> serverStatusReport(HeadlessProgramProvider.RepositoryHealth repository,
+                                                  Map<String, Object> management) {
+        boolean projectRepository = repository != HeadlessProgramProvider.RepositoryHealth.NOT_APPLICABLE;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("connected", projectRepository
+            ? repository == HeadlessProgramProvider.RepositoryHealth.CONNECTED
+            : Boolean.TRUE.equals(management.get("connected")));
+        out.put("source", projectRepository ? "project_repository" : "management");
+        out.put("repository_session", HeadlessProgramProvider.sessionLabel(repository));
+        out.put("management_connection", management);
+        return out;
     }
 }

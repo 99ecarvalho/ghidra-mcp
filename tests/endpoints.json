@@ -2656,7 +2656,7 @@
       "method": "GET",
       "category": "headless",
       "params": [],
-      "description": "Check headless server connection status"
+      "description": "Check whether this server is connected to the Ghidra Server. `connected` is the repository session of the open shared project (the same state as /health `repository_session`), i.e. the connection every read and check-in uses; `source` is `project_repository`. Without an open shared project it falls back to the optional management connection opened by /server/connect (`source`: `management`). The management connection is always reported on its own under `management_connection`."
     },
     {
       "path": "/server/version_control/add",

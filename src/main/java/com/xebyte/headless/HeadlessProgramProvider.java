@@ -820,8 +820,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
     Map<String, Object> repositorySessionReport() {
         Map<String, Object> out = new LinkedHashMap<>();
         RepositoryHealth health = repositoryHealth();
-        out.put("repository_session", health == RepositoryHealth.NOT_APPLICABLE ? "not_applicable"
-            : health == RepositoryHealth.CONNECTED ? "connected" : "lost");
+        out.put("repository_session", sessionLabel(health));
         out.put("repository_session_losses", sessions.sessionLosses());
         List<Map<String, Object>> stale = new ArrayList<>();
         for (Program program : openPrograms.values()) {
@@ -913,6 +912,12 @@ public class HeadlessProgramProvider implements ProgramProvider {
     }
 
     enum RepositoryHealth { NOT_APPLICABLE, CONNECTED, UNAVAILABLE }
+
+    /** The `repository_session` value of /health and /server/status. */
+    static String sessionLabel(RepositoryHealth health) {
+        return health == RepositoryHealth.NOT_APPLICABLE ? "not_applicable"
+            : health == RepositoryHealth.CONNECTED ? "connected" : "lost";
+    }
 
     RepositoryHealth repositoryHealth() {
         Project current = project;

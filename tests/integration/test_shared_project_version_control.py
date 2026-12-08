@@ -776,6 +776,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         status, health = self.call_response("a", "/health")
         self.assertEqual((status, health["status"], health["repository_status"]),
                          (200, "healthy", "connected"))
+        self.assert_server_status("a", True)
         self.load("a", "/Alpha")  # a published revision whose pages are read on demand
         self.ok(self.checkout("a", "/Beta"))
         self.load("a", "/Beta")
@@ -798,6 +799,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
             self.wait_for(lambda: self.call_response("a", "/health")[0] == 503,
                           "health expires with a silent upstream")
             self.assertLess(time.monotonic() - suspended, 4, "stale success was retained too long")
+            self.assert_server_status("a", False)
             started = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(max_workers=17) as requests:
                 health_calls = [requests.submit(self.call_response, "a", "/health") for _ in range(16)]
@@ -813,6 +815,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
             server.send_signal(signal.SIGCONT)
         self.wait_for(lambda: self.call_response("a", "/health")[0] == 200,
                       "health recovers after upstream resumes")
+        self.assert_server_status("a", True)
 
         client = self.processes["a"]
         server = self.processes.pop("server")
@@ -829,6 +832,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         status, health = self.call_response("a", "/health")
         self.assertEqual((status, health["status"], health["repository_status"]),
                          (503, "unavailable", "unavailable"))
+        self.assert_server_status("a", False)
         self.assertIsNone(client.poll())
         self.assertIn("GetSavedThroughDisconnect", self.name("a", "Beta"))
 
@@ -844,6 +848,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         status, health = self.call_response("a", "/health")
         self.assertEqual((status, health["status"], health["repository_status"]),
                          (200, "healthy", "connected"))
+        self.assert_server_status("a", True)
         self.assertIsNone(client.poll())
         self.denied(self.checkout("b", "/Beta"))
         # The published revision opened before the restart reads again: its remote handle died with the server.
@@ -864,6 +869,10 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         status, health = self.call_response("b", "/health")
         self.assertEqual((status, health["status"], health["repository_status"]),
                          (200, "healthy", "not_applicable"))
+        # No shared project: /server/status falls back to the management connection, which is closed.
+        local_status = self.call("b", "/server/status")
+        self.assertEqual((local_status["connected"], local_status["source"], local_status["repository_session"]),
+                         (False, "management", "not_applicable"), local_status)
 
     # --- A repository handle that is gone: the server disposed it, or the server restarted ----------------
 
@@ -1175,6 +1184,15 @@ class TestSharedProjectVersionControl(unittest.TestCase):
     def health_status(self):
         return self.call_response("a", "/health")[0]
 
+    def assert_server_status(self, role, connected):
+        """/server/status is the repository session of the open project, as /health, not /server/connect."""
+        status = self.call(role, "/server/status")
+        self.assertIs(status["connected"], connected, status)
+        self.assertEqual(status["source"], "project_repository", status)
+        self.assertEqual(status["repository_session"], "connected" if connected else "lost", status)
+        # Nobody called /server/connect: the management connection is its own, separate state.
+        self.assertIs(status["management_connection"]["connected"], False, status)
+
     @unittest.skipUnless(StalledRoute.available(), "iptables, tc and ss are needed to break the route")
     def test_health_recovers_when_a_dropped_route_returns_without_a_restart(self):
         self.restart_client_a()
@@ -1183,6 +1201,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         dropped = time.monotonic()
         self.wait_for(lambda: self.health_status() == 503, "health reports the dropped route")
         self.assertLess(time.monotonic() - dropped, 6)
+        self.assert_server_status("a", False)
         time.sleep(5)  # longer than the probe's stall bound: its blocked call must have been aborted
         self.assertEqual(self.health_status(), 503)
         # The route is back for new connections; the connections that existed when it dropped stay dead,
@@ -1192,6 +1211,7 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.wait_for(lambda: self.health_status() == 200, "health recovers after the route returns")
         self.assertLess(time.monotonic() - returned, 15)
         self.assertEqual(self.call("a", "/health")["repository_status"], "connected")
+        self.assert_server_status("a", True)
         self.ok(self.call("a", "/get_program_version_control_status", path="/Alpha"))
 
     @unittest.skipUnless(StalledRoute.available(), "iptables, tc and ss are needed to break the route")

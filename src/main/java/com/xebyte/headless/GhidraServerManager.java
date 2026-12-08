@@ -25,6 +25,7 @@ import ghidra.framework.store.ItemCheckoutStatus;
 import ghidra.framework.store.Version;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.io.IOException;
 
@@ -167,33 +168,28 @@ public class GhidraServerManager {
     }
 
     /**
-     * Get the current connection status.
+     * The manager's own optional connection (opened by {@link #connect()}, used to list repositories and
+     * administer the server). It is NOT the repository session of the active project; see
+     * {@code /server/status}.
      *
-     * @return JSON string with connection status details
+     * @return the connection fields, in report order
      */
-    public String getStatus() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("{");
-        sb.append("\"connected\": ").append(connected);
-        sb.append(", \"host\": \"").append(escapeJson(host)).append("\"");
-        sb.append(", \"port\": ").append(port);
-
+    public Map<String, Object> managementConnection() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("connected", connected);
+        out.put("host", host);
+        out.put("port", port);
         if (user != null && !user.isEmpty()) {
-            sb.append(", \"user\": \"").append(escapeJson(user)).append("\"");
+            out.put("user", user);
         }
-        
-        sb.append(", \"credentials_configured\": ").append(user != null && password != null);
-
+        out.put("credentials_configured", user != null && password != null);
         if (connected && serverAdapter != null) {
-            sb.append(", \"server_connected\": ").append(serverAdapter.isConnected());
+            out.put("server_connected", serverAdapter.isConnected());
         }
-
         if (lastError != null) {
-            sb.append(", \"last_error\": \"").append(escapeJson(lastError)).append("\"");
+            out.put("last_error", lastError);
         }
-
-        sb.append("}");
-        return sb.toString();
+        return out;
     }
 
     /**
