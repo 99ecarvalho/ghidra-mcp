@@ -84,8 +84,16 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
     private final ThreadLocal<WriteBatchManager.Ticket> admittedWrite = new ThreadLocal<>();
     private final ThreadLocal<String> admittedPath = new ThreadLocal<>();
     private CheckoutGuard checkoutGuard;
-    private static final String ATTR_QUERY = "tke.request.query";
-    private static final String ATTR_BODY = "tke.request.body";
+    /**
+     * The query and body of the request a thread serves, parsed once before admission. They are NOT
+     * {@link HttpExchange} attributes: the JDK keeps those in the attribute map of the route's
+     * {@code HttpContext}, which every concurrent request to the route shares, so one request would
+     * read, or write with, the parameters of another (a read of Gamma was answered for Alpha, and a
+     * refused request replaced the body of the leased write in flight, TKE #1262). The request runs on
+     * one thread from admission to its answer, so a thread-local is the per-request carrier.
+     */
+    record ParsedRequest(Map<String, String> query, Map<String, Object> body) {}
+    private final ThreadLocal<ParsedRequest> parsedRequest = new ThreadLocal<>();
     // Set only while a leased request that edits Program contents is running.
     private final ThreadLocal<Boolean> checkoutScope = new ThreadLocal<>();
     private final StampedLock programLifetime = new StampedLock();
@@ -456,10 +464,9 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         for (EndpointDef ep : scanner.getEndpoints()) {
             safeContext(ep.path(), exchange -> {
                 try {
-                    @SuppressWarnings("unchecked")
-                    Map<String, String> query = (Map<String, String>) exchange.getAttribute(ATTR_QUERY);
-                    @SuppressWarnings("unchecked")
-                    Map<String, Object> body = (Map<String, Object>) exchange.getAttribute(ATTR_BODY);
+                    ParsedRequest request = parsedRequest.get();
+                    Map<String, String> query = request.query();
+                    Map<String, Object> body = request.body();
                     if (rejectMissingCheckout(exchange, scanner, ep, query, body)) return;
                     Response response = null;
                     Exception handlerFailure = null;
@@ -755,7 +762,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
      * Reads the request once and refuses, before lease admission, the guard and any transaction, a
      * parameter sent where the route does not read it: the route's own binding would ignore it, and a
      * Program selector would then silently fall back to the current Program. The parsed query and body
-     * are handed to the handler through exchange attributes.
+     * are handed to the handler through {@link #parsedRequest}, on this thread.
      *
      * @return true when the request was refused (HTTP 400) and answered
      */
@@ -764,8 +771,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
         Map<String, String> query = parseQueryParams(exchange);
         Map<String, Object> body = "POST".equalsIgnoreCase(exchange.getRequestMethod())
             ? JsonHelper.parseBody(exchange.getRequestBody()) : Map.of();
-        exchange.setAttribute(ATTR_QUERY, query);
-        exchange.setAttribute(ATTR_BODY, body);
+        parsedRequest.set(new ParsedRequest(query, body));
         AnnotationScanner.Misplacement misplaced = scanner.findMisplaced(ep.path(), query, body);
         if (misplaced == null) return false;
         writeResponse(exchange, JsonHelper.toJson(misplaced.toResult()), misplaced.status(),
@@ -1011,6 +1017,7 @@ public class GhidraMCPHeadlessServer implements GhidraLaunchable {
                 // 0: a stale-handle recovery gave the lock up and could not take it back.
                 long held = requestStamp.get();
                 requestStamp.remove();
+                parsedRequest.remove();
                 if (held != 0) programLifetime.unlock(held);
             }
         };

@@ -874,7 +874,8 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         marker = self.control / ("disposed-" + user)
         marker.unlink(missing_ok=True)
         (self.control / ("dispose-" + user)).write_text("")
-        self.wait_for(marker.exists, "the server disposes the handle")
+        # The fixture creates the marker and then writes the count: wait for the count, not the file.
+        self.wait_for(lambda: marker.exists() and marker.read_text().strip(), "the server disposes the handle")
         self.assertGreaterEqual(int(marker.read_text()), 1)
 
     def health_of(self, role="a"):

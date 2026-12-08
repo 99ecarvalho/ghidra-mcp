@@ -54,6 +54,14 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- Concurrent requests to one route no longer see each other's parameters. The headless server handed the
+  parsed query and body from admission to the handler through `HttpExchange` attributes, which the JDK keeps
+  per route (`HttpContext`) and not per request: a read of one Program could run as a read of another (a
+  read of a checked-out Program was driven into another Program's stale-handle recovery and answered 503
+  `repository_unreachable` over a dropped route), and a request refused for lack of a write token replaced
+  the body of the leased write in flight. The request now carries them on its own thread. A watch that aborts
+  a stalled repository read logs the stack of the aborted thread and answers it as `blocked_in` (code
+  locations only).
 - `add_struct_field` and `modify_struct_field` no longer destroy the padding next
   to a new field. A field placed at an offset replaces only the bytes it covers:
   undefined bytes are taken, and padding held as an explicit array field is split
