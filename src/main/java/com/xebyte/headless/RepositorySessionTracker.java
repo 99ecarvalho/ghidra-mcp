@@ -18,6 +18,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * its stub and fails on the next page it has not cached. The SDK announces each replacement
  * through {@link RemoteAdapterListener}, so a snapshot whose recorded session is not the current one
  * is known to be stale before any read reaches it.
+ *
+ * <p>A replaced session also ends the event readers of the connection it replaces
+ * ({@link RepositoryEventThreads}): left alone, such a reader would later join the new session and make it
+ * fail a second time.
  */
 final class RepositorySessionTracker {
     private final AtomicLong epoch = new AtomicLong();
@@ -25,7 +29,16 @@ final class RepositorySessionTracker {
     private final AtomicLong recoveries = new AtomicLong();
     private final Map<Object, Long> openedIn = Collections.synchronizedMap(new WeakHashMap<>());
     private final RemoteAdapterListener listener = this::stateChanged;
+    private final RepositoryEventThreads eventThreads;
     private RepositoryAdapter watched;
+
+    RepositorySessionTracker() {
+        this(RepositoryEventThreads.ofProcess());
+    }
+
+    RepositorySessionTracker(RepositoryEventThreads eventThreads) {
+        this.eventThreads = eventThreads;
+    }
 
     /** Follow the repository of the project that was just made active (null: a local project). */
     synchronized void attach(RepositoryAdapter repository) {
@@ -44,8 +57,11 @@ final class RepositorySessionTracker {
 
     void stateChanged(Object source) {
         epoch.incrementAndGet();
-        if (source instanceof RepositoryAdapter repository && !repository.isConnected()) {
-            losses.incrementAndGet();
+        if (source instanceof RepositoryAdapter repository) {
+            boolean connected = repository.isConnected();
+            if (!connected) losses.incrementAndGet();
+            // The SDK starts the reader of a new connection before it announces it.
+            eventThreads.retire(repository.getName(), connected);
         }
     }
 
@@ -62,6 +78,11 @@ final class RepositorySessionTracker {
     boolean isStale(Object program) {
         Long session = openedIn.get(program);
         return session != null && session != epoch.get();
+    }
+
+    /** Event readers alive for the followed repository: exactly one while connected, none after a loss. */
+    synchronized int eventReaders() {
+        return watched == null ? 0 : eventThreads.count(watched.getName());
     }
 
     long sessionLosses() {

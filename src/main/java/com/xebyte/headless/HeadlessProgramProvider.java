@@ -822,6 +822,7 @@ public class HeadlessProgramProvider implements ProgramProvider {
         RepositoryHealth health = repositoryHealth();
         out.put("repository_session", sessionLabel(health));
         out.put("repository_session_losses", sessions.sessionLosses());
+        out.put("repository_event_readers", sessions.eventReaders());
         List<Map<String, Object>> stale = new ArrayList<>();
         for (Program program : openPrograms.values()) {
             if (!sessions.isStale(program)) continue;

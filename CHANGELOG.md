@@ -77,6 +77,52 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Fixed
 
+- One stall of the route to the Ghidra Server costs the MCP at most one repository
+  session, and a short one none (TKE #1407). Two causes, both in our client:
+  1. The health probe closed its socket after 10 s of silence. The SDK takes the failed
+     call for a lost connection and drops the session, which invalidates the remote
+     buffer of every open published Program (each one reopened on its next read), for a
+     stall that the server would have survived. The Ghidra Server disposes a client's
+     repository handle only when the client did not come back for events between two
+     consecutive 30 s checks (`RepositoryHandleImpl.checkHandle`), so it keeps one for
+     30 to 60 s of silence depending on where the stall falls between the checks.
+     Measured in the disposable-server harness with a silent drop and a plain TCP resume
+     (the connections survive and resume at TCP's next retransmission): 15 s and 25 s
+     stalls were never disposed (no loss, health back 12 s and 3 s after the route
+     returned); a 35 s stall that spanned two checks, and 45 s and 55 s ones, were
+     disposed by the server (at about 36 s) and cost one session. The probe now waits
+     45 s, the middle of that range (`GHIDRA_MCP_REPOSITORY_STALL_SECONDS` still lowers
+     it when smaller, as before). `/health` stays `unavailable` from the third second of
+     silence, as before; only the abort, and with it the loss of the session, is later.
+     The cost is a route that comes back for new connections while the old ones stay
+     dead (a firewall that forgot its state): the probe then reconnects after 45 s of
+     silence instead of 10 s. The stall bound of repository operations and transfers
+     (60 s, `GHIDRA_MCP_REPOSITORY_STALL_SECONDS`, 120 s in TKE) and of reads of an open
+     Program (20 s) is unchanged.
+  2. After a stall that did cost the session, the MCP sometimes dropped the rebuilt
+     session again 30 to 60 s later, at the server's next handle check, with no new
+     outage ("Disconnected from repository" / "Connected to repository" and no server
+     disconnect; eduardo 07:02 and leonardo 14:58 on 2026-12-09). The SDK's event
+     reader thread (`RepChangeDispatcher-<repository>`) of the dropped connection is
+     blocked in the server's `getEvents` long poll; its `stop()` only interrupts it,
+     which a socket read ignores, and the thread's loop ends only when the dispatcher's
+     `thread` field is null, which a reconnect fills with the next reader. When the route
+     returned and the server answered, the old reader asked the adapter for events again
+     and got the handle of the new connection: two threads on one handle. The server's
+     `getEvents` waits once, so at its next check both woke on one batch and the one that
+     found the queue empty failed with `Handle disposed by server`; the adapter treats
+     that as a lost connection and rebuilt the session. Which thread lost was a race,
+     hence "sometimes". Reopening Programs is not involved
+     (the same happens with none open). The session tracker now closes the sockets of
+     the event readers of a replaced connection as soon as the SDK announces the
+     replacement, so they end at once and only the new connection's reader remains.
+     `/health` reports `repository_event_readers` (1 while connected, 0 after a loss).
+  A stall the server survives (15 s in the harness) now costs no session loss and no
+  reopening; one it does not survive (60 s) costs exactly one reconnect, after which a
+  clean published Program is reopened by its next read. A checked-out Program with
+  edits keeps its checkout and its saved edit in both cases and can still be checked
+  in; only a published snapshot is ever reopened, and never one with unsaved changes
+  (`stale_program_handle`, `reason: unsaved_changes`, unchanged).
 - The shared-project integration harness no longer writes Python bytecode into the bridge dependencies it is
   given. `GHIDRA_SHARED_TEST_BRIDGE_DEPS` may name the site-packages of a verified, read-only release; inside
   `unshare -Urn` the test process is root of its user namespace and ignores that release's 0500/0400 modes, so
@@ -133,10 +179,10 @@ Complete version history for the Ghidra MCP Server project.
   automatically; a call made while an aborted one still unwinds is refused with
   `repository_operation_pending`. TCP connects are bounded as well.
 - The repository stall watchdog now also covers what the first version left open.
-  The repository health probe runs each sample under a 10 s watch (the read stall
-  if lower): a silent route no longer leaves its worker blocked on a dead
-  connection, so `/health` recovers when the route returns, without restarting
-  the MCP. Reads of an already open versioned Program, which fetch database pages
+  The repository health probe runs each sample under a stall watch (45 s, or the
+  configured stall bound if lower; see TKE #1407 below): a silent route no longer
+  leaves its worker blocked on a dead connection, so `/health` recovers when the
+  route returns, without restarting the MCP. Reads of an already open versioned Program, which fetch database pages
   from the server on the request thread, end after the read stall (20 s) with HTTP
   503 `code: "repository_unreachable"`, `read_only: true`; only the sockets that
   thread waits on are closed (never the event long-poll), the Program is not

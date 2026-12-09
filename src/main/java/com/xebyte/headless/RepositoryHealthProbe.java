@@ -19,13 +19,23 @@ import java.util.function.Supplier;
  * sample and health recovers as soon as the route returns, instead of staying stuck on a connection the
  * operating system gives up on after many minutes. Health is already {@code unavailable} by then: a
  * sample older than three seconds is not a success.
+ *
+ * <p>Closing the sample's socket is not harmless: the SDK takes the failed call for a lost connection,
+ * checks the server, and when the check cannot get through either (the watch refuses new sockets for the
+ * thread until the sample is over) drops the session, which invalidates the remote buffers of every open
+ * Program. So the bound is the time the Ghidra Server itself keeps a client that has gone quiet. The server
+ * disposes a repository handle when its client did not come back for events between two consecutive checks
+ * ({@code RepositoryHandleImpl.checkHandle}, every {@code CLIENT_CHECK_PERIOD} = 30 s), i.e. after 30 to
+ * 60 s of silence depending on where the stall falls between the checks. A shorter stall leaves the
+ * connections, which resume when the route returns, and the session intact; a longer one has most likely
+ * cost the session on the server side anyway. 45 s sits in the middle of that range.
  */
 final class RepositoryHealthProbe implements AutoCloseable {
     private static final long REFRESH_SECONDS = 1;
     private static final long MAX_AGE_NANOS = TimeUnit.SECONDS.toNanos(3);
     private static final long NETWORK_RECONNECT_SECONDS = 2;
     private static final long MAX_LOGIN_RECONNECT_SECONDS = 30;
-    private static final long STALL_MILLIS = 10_000;
+    private static final long STALL_MILLIS = 45_000;
 
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(task -> {
         Thread thread = new Thread(task, "ghidra-mcp-repository-health");
@@ -59,8 +69,13 @@ final class RepositoryHealthProbe implements AutoCloseable {
             && System.nanoTime() - sample.completedAt() < MAX_AGE_NANOS;
     }
 
+    /** The silence after which a sample gives up: the server's tolerance, or the configured stall bound if lower. */
+    static long stallMillis(RepositoryOperationGuard guard) {
+        return Math.min(STALL_MILLIS, guard.transferStallMillis());
+    }
+
     private void refresh(Supplier<Project> activeProject) {
-        long stall = Math.min(STALL_MILLIS, guard.readStallMillis());
+        long stall = stallMillis(guard);
         try (RepositoryOperationGuard.Watch watch = guard.watch("Repository health probe", stall)) {
             sample(activeProject);
             // Report an outage once, not every sample: the route stays down for as long as it stays down.

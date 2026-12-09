@@ -154,6 +154,11 @@ final class RepositoryOperationGuard {
         return TimeUnit.NANOSECONDS.toMillis(readStallNanos);
     }
 
+    /** The bound for operations that move data or change the server, see {@link #run}. */
+    long transferStallMillis() {
+        return TimeUnit.NANOSECONDS.toMillis(mutationStallNanos);
+    }
+
     /** Progress sink for the SDK calls of the running guarded operation; inert on other threads. */
     ConsoleTaskMonitor monitor() {
         return monitor;
