@@ -134,8 +134,8 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         return result
 
     @classmethod
-    def wait_for(cls, predicate, label):
-        deadline = time.monotonic() + 20
+    def wait_for(cls, predicate, label, timeout=20):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
                 if predicate():
@@ -1213,6 +1213,107 @@ class TestSharedProjectVersionControl(unittest.TestCase):
         self.assertEqual(self.call("a", "/health")["repository_status"], "connected")
         self.assert_server_status("a", True)
         self.ok(self.call("a", "/get_program_version_control_status", path="/Alpha"))
+
+    # --- One stall of the route costs at most one session (TKE #1407) ----------------------------------------
+
+    def server_log_count(self, needle):
+        return (self.root / "server.log").read_text(errors="replace").count(needle)
+
+    def client_log_count(self, needle, role="a"):
+        return (self.root / (role + ".log")).read_text(errors="replace").count(needle)
+
+    def server_check(self, role="a"):
+        """One run of the Ghidra Server's own 30 s handle check, now, for this client's handles."""
+        user = "fixture_" + role
+        marker = self.control / ("ticked-" + user)
+        marker.unlink(missing_ok=True)
+        (self.control / ("tick-" + user)).write_text("")
+        self.wait_for(lambda: marker.exists() and marker.read_text().strip(), "the server checks the handles")
+        return int(marker.read_text())
+
+    def stage_stall_programs(self):
+        """A clean published snapshot (Alpha) and a checked-out Program with an edit (Beta), in a client that
+        runs with the production stall bound (TKE sets 120 s)."""
+        self.restart_client_a("120")
+        self.load("a", "/Alpha")
+        self.ok(self.checkout("a", "/Beta"))
+        self.load("a", "/Beta")
+        renamed = self.call("a", "/rename_function_by_address",
+                            {"function_address": "1000", "new_name": "GetEditedThroughStall"}, program="Beta")
+        self.assertNotIn("error", renamed, renamed)
+        edited = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
+        self.assertTrue(edited["modified_since_checkout"], edited)
+        before = self.health_of()
+        self.assertEqual((before["repository_session"], before["repository_event_readers"],
+                          before["stale_program_handles"]), ("connected", 1, 0), before)
+        return edited, before
+
+    def assert_edit_survived(self, edited):
+        """The checked-out Program keeps its checkout and its edit, and the edit can still be published."""
+        status = self.ok(self.call("a", "/get_program_version_control_status", path="/Beta"))
+        self.assertEqual(status["checkout_id"], edited["checkout_id"], status)
+        self.assertTrue(status["modified_since_checkout"], status)
+        self.assertIn("GetEditedThroughStall", self.name("a", "Beta"))
+        published = self.ok(self.call("a", "/checkin_program", {"path": "/Beta", "comment": "after the stall"}))
+        self.assertTrue(published["version_bumped"], published)
+        self.assertEqual(published["version"], edited["server_version"] + 1, published)
+
+    @unittest.skipUnless(StalledRoute.available(), "iptables, tc and ss are needed to break the route")
+    def test_a_route_stall_the_server_survives_costs_no_session_loss(self):
+        """15 s of silence is less than the 30 to 60 s the Ghidra Server keeps a client that has gone quiet:
+        the connections resume when the route returns, so nothing may be dropped, rebuilt or reopened."""
+        edited, before = self.stage_stall_programs()
+        handles = self.server_log_count("Generated handle (fixture_a@")
+        self.route.drop()
+        time.sleep(15)
+        self.route.restore()  # the connections resume by themselves, after TCP's next retransmission
+        self.wait_for(lambda: self.health_status() == 200, "health returns when the connections resume")
+        # Let the server run at least one of its own checks after the stall before judging it.
+        time.sleep(35)
+        after = self.health_of()
+        self.assertEqual(after["repository_session_losses"], before["repository_session_losses"], after)
+        self.assertEqual((after["repository_session"], after["repository_event_readers"]), ("connected", 1), after)
+        self.assertEqual((after["stale_program_handles"], after["stale_program_recoveries"]), (0, 0), after)
+        self.assertEqual(self.client_log_count("Disconnected from"), 0)
+        self.assertEqual(self.server_log_count("Generated handle (fixture_a@"), handles, "a new session was built")
+        self.assertEqual(self.server_log_count("Not listening (may be sleeping)! (fixture_a)"), 0)
+        self.assertIn("GetInitialValue", self.read_alpha("/decompile_function", address="1000"))
+        self.assertEqual(self.health_of()["stale_program_recoveries"], 0, "the snapshot was reopened")
+        self.assert_edit_survived(edited)
+
+    @unittest.skipUnless(StalledRoute.available(), "iptables, tc and ss are needed to break the route")
+    def test_a_route_stall_the_server_does_not_survive_costs_exactly_one_reconnect(self):
+        """60 s of silence is longer than the server keeps the client: the session is lost once and rebuilt
+        once. The event reader of the lost connection must not outlive it and fail the rebuilt one at the
+        server's next check."""
+        edited, before = self.stage_stall_programs()
+        handles = self.server_log_count("Generated handle (fixture_a@")
+        self.route.drop()
+        time.sleep(60)
+        self.route.restore()
+        self.wait_for(lambda: self.health_status() == 200, "health returns after the route does", timeout=30)
+        after = self.health_of()
+        self.assertEqual(after["repository_session_losses"], before["repository_session_losses"] + 1, after)
+        self.assertEqual(after["repository_event_readers"], 1, "the reader of the lost connection is still alive")
+        self.assertEqual(self.server_log_count("Generated handle (fixture_a@"), handles + 1)
+
+        # The server's checks go on: the abandoned handle is disposed, the live one is kept, and neither
+        # may cost a second reconnect. A reader left over from the lost connection would fail the live one.
+        for _ in range(3):
+            self.assertGreaterEqual(self.server_check(), 1)
+            time.sleep(1.5)
+        self.assertEqual(self.client_log_count("Disconnected from repository"), 1)
+        final = self.health_of()
+        self.assertEqual((final["repository_session_losses"], final["repository_event_readers"]),
+                         (before["repository_session_losses"] + 1, 1), final)
+        self.assertEqual(self.server_log_count("Generated handle (fixture_a@"), handles + 1)
+
+        # What the one reconnect costs the open Programs: the clean snapshot reopens by itself on its next
+        # read, the edited checkout is not touched.
+        self.assertEqual(final["stale_program_handles"], 1, final)
+        self.assertIn("GetInitialValue", self.read_alpha("/decompile_function", address="1000"))
+        self.assertEqual(self.health_of()["stale_program_recoveries"], 1)
+        self.assert_edit_survived(edited)
 
     @unittest.skipUnless(StalledRoute.available(), "iptables, tc and ss are needed to break the route")
     def test_lazy_read_of_an_open_versioned_program_fails_fast_and_recovers(self):

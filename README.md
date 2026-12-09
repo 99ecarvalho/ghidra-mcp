@@ -1302,7 +1302,9 @@ aborted (the SDK sends no progress while a file is uploaded). Reads of an open v
 Program, which fetch pages from the server, are bounded too: after 20 s without a byte the
 request ends with HTTP 503 `repository_unreachable` (`read_only: true`) and only that
 thread's sockets are closed; repeat the read when the route is back. The repository health
-probe aborts a silent sample after 10 s, so `/health` recovers without an MCP restart.
+probe aborts a silent sample after 45 s (the Ghidra Server keeps a quiet client for 30 to 60 s, and the
+abort drops the session), so `/health` recovers without an MCP restart; a stall the server survives costs no
+session, one it does not costs exactly one reconnect.
 **A dead repository handle is rebuilt, not reported.** Ghidra Server disposes a client's
 repository handle (and every remote buffer of the Programs read through it) when the client
 has not come back for its events between two 30 s checks, and a server restart invalidates all
@@ -1313,7 +1315,8 @@ changes, an owned checkout, pending local work or a running operation is never r
 the read answers HTTP 503 `code: "stale_program_handle"` with `recoverable: false`, `reason`
 (`unsaved_changes`, `owned_checkout`, `pending_local_work`, `program_busy`, `file_replaced`,
 `repository_unreachable`, `reopen_failed`) and the `recovery` step. `/health` shows the state:
-`repository_session` (`connected` or `lost`), `repository_session_losses`, `stale_program_handles`
+`repository_session` (`connected` or `lost`), `repository_session_losses`, `repository_event_readers`
+(one while connected), `stale_program_handles`
 with `stale_programs` (path, version) and `stale_program_recoveries`; `status` is `unavailable`
 whenever the session is lost. The MCP reconnects by itself once the server answers; it needs no
 restart. Published read-only Programs that are clean are not pending work: they need neither a
