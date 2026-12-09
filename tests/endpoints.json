@@ -56,7 +56,7 @@
         "offset",
         "program"
       ],
-      "description": "Add a field to a structure: appended when offset is omitted, otherwise placed at that byte offset. Only the bytes the field covers change: undefined bytes and padding held as an explicit array field are split (the remaining padding stays as arrays of the same element type at the right offsets), other fields, offsets, names and the type identity are untouched. A field that would cut into another non-array field is refused with field_overlap; the response lists split_arrays and replaced_fields."
+      "description": "Add a field to a structure: appended when offset is omitted, otherwise placed at that byte offset. Only the bytes the field covers change: undefined bytes and padding held as an explicit array field are split (the remaining padding stays as arrays of the same element type at the right offsets), other fields, offsets, names and the type identity are untouched. A field that would cut into another non-array field is refused with field_overlap; the response lists split_arrays and replaced_fields. The field is read back: unless it starts at the requested offset with its full size, no other field moved and the size did not change unasked, the write is rolled back and refused with placement_mismatch (a packed structure places by order and alignment, not by offset); success reports placed_offset and placed_length."
     },
     {
       "path": "/analysis_status",
@@ -2050,7 +2050,7 @@
         "new_name",
         "program"
       ],
-      "description": "Modify a field in a structure. Fields can be identified by name or by offset (for unnamed fields); offset:N inside undefined bytes or an explicit padding array places the new type at N. A new type replaces only the bytes it covers (the rest of a padding array stays as arrays, other fields and the type identity are untouched; a cut into another non-array field is refused with field_overlap). For layout size changes (grow/shrink padding), use resize_struct instead of manual delete+create."
+      "description": "Modify a field in a structure. Fields can be identified by name or by offset (for unnamed fields); offset:N inside undefined bytes or an explicit padding array places the new type at N. A new type replaces only the bytes it covers (the rest of a padding array stays as arrays, other fields and the type identity are untouched; a cut into another non-array field is refused with field_overlap). The new type is read back: unless it sits at the field's offset with its full size, no other field moved and the size did not change unasked, the write is rolled back and refused with placement_mismatch (on a packed structure a type of another size or alignment moves fields); success reports placed_offset and placed_length. For layout size changes (grow/shrink padding), use resize_struct instead of manual delete+create."
     },
     {
       "path": "/modify_struct_field_type",

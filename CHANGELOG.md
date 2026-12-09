@@ -8,6 +8,20 @@ Complete version history for the Ghidra MCP Server project.
 
 ### Changed
 
+- Every struct field write is read back (TKE #1398). `add_struct_field` with an
+  `offset`, and `modify_struct_field` / `modify_struct_field_type` /
+  `embed_struct_field` with a new type, now check inside the same transaction that
+  the field starts at the requested offset with its full size, that no other field
+  moved, changed or vanished, and that the size did not change except to make room
+  for a field that ends past it. Otherwise the write is rolled back and refused with
+  `placement_mismatch` (`requested_offset`/`requested_length`,
+  `placed_offset`/`placed_length`, `packed`, `alignment`, `size_before`/`size_after`,
+  `shifted_fields` with each field's old offset and `now_offset`). On a packed
+  structure Ghidra places by order and alignment, not by offset: a `byte[144]` asked
+  at 132 right after a 1-byte field at 128 used to land at 129 and still answer
+  `success: true, offset: 132`. Successes report `placed_offset` and `placed_length`.
+  A type change on a packed structure or a bit-field now keeps the field's name and
+  comment (Ghidra's ordinal replace used to drop them).
 - Headless `/server/status` (`server_status`) `connected` is now the repository
   session of the open shared project, the same state as `/health`
   `repository_session`, instead of the optional `/server/connect` management

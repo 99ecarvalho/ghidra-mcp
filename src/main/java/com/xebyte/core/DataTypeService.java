@@ -1471,7 +1471,8 @@ public class DataTypeService {
      * </ul>
      * Undefined bytes are simply taken. A field that ends past the structure grows it. Nothing is changed
      * when the request is refused. Packed structures have no byte offsets to place at and use Ghidra's own
-     * {@code replaceAtOffset}.
+     * {@code replaceAtOffset}, which places by order and alignment and can ignore {@code offset}: every
+     * caller reads the result back with {@link #verifyPlacement} inside the same transaction (#1398).
      *
      * @throws TxRejection {@code field_overlap} or {@code invalid_field_length}
      */
@@ -1568,10 +1569,156 @@ public class DataTypeService {
         return piece;
     }
 
+    // -----------------------------------------------------------------------
+    // Read-back of every struct write (TKE #1398)
+    // -----------------------------------------------------------------------
+
+    /** One defined component as the read-back compares it: where it is, how long, its type and name. */
+    record ComponentView(int offset, int length, String type, String name, int bitOffset) {
+        static ComponentView of(DataTypeComponent component) {
+            int bitOffset = component.getDataType() instanceof BitFieldDataType bits ? bits.getBitOffset() : -1;
+            return new ComponentView(component.getOffset(), component.getLength(),
+                    component.getDataType().getPathName(), component.getFieldName(), bitOffset);
+        }
+
+        Map<String, Object> describe() {
+            return JsonHelper.mapOf("offset", offset, "length", length, "type", type, "field_name", name);
+        }
+    }
+
+    /**
+     * The layout a struct write must keep, captured before the write: the size and every defined component
+     * the write may not replace. On an unpacked structure that is every component outside the bytes
+     * {@code [offset, offset + length)} the write targets ({@link #placeStructField} refuses, replaces or
+     * splits the ones inside). On a packed structure Ghidra replaces at most the component that contains
+     * {@code offset}, so every other component must stay where it was.
+     */
+    record LayoutBefore(int size, int alignment, boolean packed, List<ComponentView> untouched) {
+        static LayoutBefore capture(Structure struct, int offset, int length) {
+            int end = offset + length;
+            boolean packed = struct.isPackingEnabled();
+            List<ComponentView> untouched = new ArrayList<>();
+            for (DataTypeComponent component : struct.getDefinedComponents()) {
+                int cs = component.getOffset();
+                int ce = cs + component.getLength();
+                boolean mayChange;
+                if (component.getLength() == 0) {
+                    mayChange = packed ? cs == offset : cs >= offset && cs < end;
+                } else {
+                    mayChange = packed ? cs <= offset && offset < ce : cs < end && ce > offset;
+                }
+                if (!mayChange) {
+                    untouched.add(ComponentView.of(component));
+                }
+            }
+            return new LayoutBefore(struct.getLength(), struct.getAlignment(), packed, untouched);
+        }
+    }
+
+    /**
+     * Read the structure back after a write and refuse the write unless the field is where it was asked:
+     * a component starting at {@code offset}, {@code length} bytes long, of {@code type}; no other field
+     * moved, changed or vanished; and the size did not change except to make room for a field that ends
+     * past it. On a packed structure Ghidra lays components out by order and alignment, so a requested
+     * offset can be silently ignored (TKE #1398: asked at 132, placed at 129). The refusal is thrown
+     * inside the write transaction, which rolls the whole write back.
+     *
+     * @return {@code placed_offset} and {@code placed_length} for the success response
+     * @throws TxRejection {@code placement_mismatch}
+     */
+    static Map<String, Object> verifyPlacement(Structure struct, LayoutBefore before, String tool,
+                                               String fieldName, int offset, int length, DataType type) {
+        DataTypeComponent placed = null;
+        for (DataTypeComponent component : struct.getDefinedComponents()) {
+            if (component.getOffset() == offset && component.getLength() > 0
+                    && component.getDataType().isEquivalent(type)) {
+                placed = component;
+                break;
+            }
+        }
+
+        List<ComponentView> after = new ArrayList<>();
+        for (DataTypeComponent component : struct.getDefinedComponents()) {
+            after.add(ComponentView.of(component));
+        }
+        Set<ComponentView> afterSet = new HashSet<>(after);
+        Set<ComponentView> untouchedSet = new HashSet<>(before.untouched());
+        List<Map<String, Object>> shifted = new ArrayList<>();
+        for (ComponentView kept : before.untouched()) {
+            if (afterSet.contains(kept)) {
+                continue;
+            }
+            Map<String, Object> entry = kept.describe();
+            Integer now = null;
+            for (ComponentView candidate : after) {
+                if (!untouchedSet.contains(candidate) && Objects.equals(candidate.name(), kept.name())
+                        && candidate.type().equals(kept.type())) {
+                    now = candidate.offset();
+                    break;
+                }
+            }
+            entry.put("now_offset", now);
+            shifted.add(entry);
+        }
+
+        int size = struct.getLength();
+        int end = offset + length;
+        boolean sizeOk = end <= before.size() ? size == before.size()
+                : size >= end && size - end < Math.max(1, struct.getAlignment());
+        boolean placedOk = placed != null && placed.getLength() == length;
+        if (placedOk && shifted.isEmpty() && sizeOk) {
+            return JsonHelper.mapOf("placed_offset", placed.getOffset(), "placed_length", placed.getLength());
+        }
+
+        // Where did it go? The first new component of the requested type, if any.
+        Integer placedOffset = placed != null ? placed.getOffset() : null;
+        Integer placedLength = placed != null ? placed.getLength() : null;
+        if (placed == null) {
+            for (DataTypeComponent component : struct.getDefinedComponents()) {
+                if (!untouchedSet.contains(ComponentView.of(component))
+                        && component.getDataType().isEquivalent(type)) {
+                    placedOffset = component.getOffset();
+                    placedLength = component.getLength();
+                    break;
+                }
+            }
+        }
+
+        StringBuilder message = new StringBuilder(tool).append(": '").append(fieldName).append("' (")
+                .append(type.getName()).append(", ").append(length).append(" byte(s)) was asked at offset ")
+                .append(offset);
+        if (!placedOk) {
+            message.append(placedOffset == null ? " but Ghidra did not place it there"
+                    : " but Ghidra placed it at offset " + placedOffset + " (" + placedLength + " byte(s))");
+        } else {
+            message.append(" and landed there");
+        }
+        if (!shifted.isEmpty()) {
+            message.append(placedOk ? " but" : " and").append(" it moved or changed ").append(shifted.size())
+                    .append(" other field(s), first '").append(shifted.get(0).get("field_name"))
+                    .append("' at offset ").append(shifted.get(0).get("offset"));
+        }
+        if (!sizeOk) {
+            message.append("; the size went from ").append(before.size()).append(" to ").append(size);
+        }
+        message.append(". Nothing was changed: the write was rolled back.");
+        if (before.packed()) {
+            message.append(" The structure is packed: Ghidra lays its fields out by order and alignment, not"
+                    + " by offset. Read it with get_struct_layout; to put a field at an exact offset, add an"
+                    + " explicit padding field before it (e.g. byte[3]) or use a type whose alignment puts it"
+                    + " there, and use recreate_struct for a deliberate re-layout.");
+        }
+        throw new TxRejection("placement_mismatch", message.toString(),
+                "requested_offset", offset, "requested_length", length,
+                "placed_offset", placedOffset, "placed_length", placedLength,
+                "packed", before.packed(), "alignment", before.alignment(),
+                "size_before", before.size(), "size_after", size, "shifted_fields", shifted);
+    }
+
     /**
      * Modify a field in an existing structure
      */
-    @McpTool(path = "/modify_struct_field", method = "POST", description = "Modify a field in a structure. Fields can be identified by name or by offset (for unnamed fields); offset:N inside undefined bytes or an explicit padding array places the new type at N. A new type replaces only the bytes it covers (the rest of a padding array stays as arrays, other fields and the type identity are untouched; a cut into another non-array field is refused with field_overlap). For layout size changes (grow/shrink padding), use resize_struct instead of manual delete+create.", category = "datatype")
+    @McpTool(path = "/modify_struct_field", method = "POST", description = "Modify a field in a structure. Fields can be identified by name or by offset (for unnamed fields); offset:N inside undefined bytes or an explicit padding array places the new type at N. A new type replaces only the bytes it covers (the rest of a padding array stays as arrays, other fields and the type identity are untouched; a cut into another non-array field is refused with field_overlap). The new type is read back: unless it sits at the field's offset with its full size, no other field moved and the size did not change unasked, the write is rolled back and refused with placement_mismatch (on a packed structure a type of another size or alignment moves fields); success reports placed_offset and placed_length. For layout size changes (grow/shrink padding), use resize_struct instead of manual delete+create.", category = "datatype")
     public Response modifyStructField(
             @Param(value = "struct_name", source = ParamSource.BODY) String structName,
             @Param(value = "field_name", source = ParamSource.BODY, defaultValue = "",
@@ -1660,14 +1807,23 @@ public class DataTypeService {
                 }
 
                 Placement placement = null;
+                Map<String, Object> placed = null;
                 if (changeType && (targetComponent.isBitFieldComponent() || struct.isPackingEnabled())) {
-                    // Offsets do not address bit-fields or packed members: keep Ghidra's ordinal replace.
-                    struct.replace(targetComponent.getOrdinal(), newDataType, newDataType.getLength());
+                    // Offsets do not address bit-fields or packed members: keep Ghidra's ordinal replace,
+                    // with the field's name and comment, then read back that nothing moved (#1398).
+                    int placeOffset = targetComponent.getOffset();
+                    int placeLength = newDataType.getLength();
+                    LayoutBefore before = LayoutBefore.capture(struct, placeOffset,
+                            Math.max(placeLength, targetComponent.getLength()));
+                    struct.replace(targetComponent.getOrdinal(), newDataType, placeLength,
+                            targetComponent.getFieldName(), targetComponent.getComment());
                     if (changeName) {
                         targetComponent = struct.getComponent(targetComponent.getOrdinal()); // Refresh component
                         targetComponent.setFieldName(NamingConventions.applyStructFieldNamingPolicy(
                                 newName, targetComponent.getDataType().getName()));
                     }
+                    placed = verifyPlacement(struct, before, "modify_struct_field", fieldName, placeOffset,
+                            placeLength, newDataType);
                 } else if (changeType) {
                     // Replace only the bytes the new type covers. A "offset:N" inside padding (an array, or
                     // undefined bytes) places the type at N; otherwise the component is replaced where it starts.
@@ -1680,12 +1836,16 @@ public class DataTypeService {
                     if (changeName) {
                         placedName = NamingConventions.applyStructFieldNamingPolicy(newName, newDataType.getName());
                     }
+                    LayoutBefore before = LayoutBefore.capture(struct, placeOffset, newDataType.getLength());
                     try {
                         placement = placeStructField(struct, placeOffset, newDataType,
                                 newDataType.getLength(), placedName, placedComment);
                     } catch (TxRejection refusal) {
                         return rejected(refusal.code, refusal.getMessage(), refusal.extra);
                     }
+                    // Not caught: a mismatch must roll the transaction back (#1398).
+                    placed = verifyPlacement(struct, before, "modify_struct_field", fieldName, placeOffset,
+                            newDataType.getLength(), newDataType);
                 } else if (changeName) {
                     // Rename only: the containing component keeps its type and bytes.
                     targetComponent.setFieldName(NamingConventions.applyStructFieldNamingPolicy(
@@ -1698,6 +1858,9 @@ public class DataTypeService {
                         "new_type", changeType ? newType : null, "new_name", changeName ? newName : null);
                 if (placement != null) {
                     out.putAll(placement.toMap());
+                }
+                if (placed != null) {
+                    out.putAll(placed);
                 }
                 return Response.ok(out);
             });
@@ -2087,7 +2250,7 @@ public class DataTypeService {
     /**
      * Add a new field to an existing structure
      */
-    @McpTool(path = "/add_struct_field", method = "POST", description = "Add a field to a structure: appended when offset is omitted, otherwise placed at that byte offset. Only the bytes the field covers change: undefined bytes and padding held as an explicit array field are split (the remaining padding stays as arrays of the same element type at the right offsets), other fields, offsets, names and the type identity are untouched. A field that would cut into another non-array field is refused with field_overlap; the response lists split_arrays and replaced_fields.", category = "datatype")
+    @McpTool(path = "/add_struct_field", method = "POST", description = "Add a field to a structure: appended when offset is omitted, otherwise placed at that byte offset. Only the bytes the field covers change: undefined bytes and padding held as an explicit array field are split (the remaining padding stays as arrays of the same element type at the right offsets), other fields, offsets, names and the type identity are untouched. A field that would cut into another non-array field is refused with field_overlap; the response lists split_arrays and replaced_fields. The field is read back: unless it starts at the requested offset with its full size, no other field moved and the size did not change unasked, the write is rolled back and refused with placement_mismatch (a packed structure places by order and alignment, not by offset); success reports placed_offset and placed_length.", category = "datatype")
     public Response addStructField(
             @Param(value = "struct_name", source = ParamSource.BODY) String structName,
             @Param(value = "field_name", source = ParamSource.BODY) String fieldName,
@@ -2132,10 +2295,12 @@ public class DataTypeService {
                 }
 
                 Placement placement = null;
+                Map<String, Object> placed;
                 if (offset >= 0) {
                     // Overlay at a specific offset: only the bytes the field covers change, padding that
                     // is an explicit array keeps the rest of its bytes, other fields are never shifted or
                     // replaced (placeStructField refuses with field_overlap), and the type keeps its identity.
+                    LayoutBefore before = LayoutBefore.capture(struct, offset, newFieldType.getLength());
                     try {
                         placement = placeStructField(struct, offset, newFieldType,
                                 newFieldType.getLength(), finalFieldName, null);
@@ -2143,15 +2308,22 @@ public class DataTypeService {
                         // Refused before anything was changed: answer normally instead of rolling back.
                         return rejected(refusal.code, refusal.getMessage(), refusal.extra);
                     }
+                    // Read the field back. Not caught: a mismatch (a packed structure places by order and
+                    // alignment, not by offset) must roll the transaction back (#1398).
+                    placed = verifyPlacement(struct, before, "add_struct_field", finalFieldName, offset,
+                            newFieldType.getLength(), newFieldType);
                 } else {
                     // Add at end
-                    struct.add(newFieldType, finalFieldName, null);
+                    DataTypeComponent added = struct.add(newFieldType, finalFieldName, null);
+                    placed = JsonHelper.mapOf("placed_offset", added.getOffset(),
+                            "placed_length", added.getLength());
                 }
 
                 Map<String, Object> out = JsonHelper.mapOf("success", true, "message",
                         "Successfully added field '" + finalFieldName + "' to structure '" + structName + "'",
                         "struct_name", structName, "field_name", finalFieldName, "field_type", fieldType,
                         "offset", offset, "size", struct.getLength());
+                out.putAll(placed);
                 if (placement != null) {
                     out.putAll(placement.toMap());
                 }

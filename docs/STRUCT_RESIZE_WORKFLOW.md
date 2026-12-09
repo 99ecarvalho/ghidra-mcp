@@ -61,6 +61,18 @@ new offset, is refused with `field_overlap` and nothing changes: remove that fie
 leaves its remaining bytes undefined). Leftover padding that is not a whole number of array
 elements stays undefined.
 
+Every such write is read back in the same transaction: the field must start at the requested offset
+with its full size, no other field may move, change or vanish, and the size may change only to make
+room for a field that ends past it. Otherwise the write is rolled back and refused with
+`placement_mismatch`, naming `placed_offset`, `placed_length` and any `shifted_fields`. Successes
+report `placed_offset` and `placed_length`.
+
+On a **packed** structure Ghidra lays fields out by order and alignment, not by offset: a `byte[144]`
+asked at 132 right after a 1-byte field at 128 lands at 129, and a type of another size or alignment
+moves the fields after it. Such a write is refused. To put a field at an exact offset there, add an
+explicit padding field before it (for example `byte[3]` at 129), use a type whose alignment puts it
+there, or rebuild the layout deliberately with `recreate_struct`.
+
 ## `recreate_struct`
 
 Replace the whole layout of a structure from a `fields` JSON array (same shape as `create_struct`):
